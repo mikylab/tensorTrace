@@ -1,0 +1,4 @@
+# The repo is LF throughout. OneDrive/editors on Windows have rewritten the working
+# tree to CRLF before, which turns a 260-line change into a 14,000-line diff.
+# Normalize on commit and check out LF everywhere.
+* text=auto eol=lf

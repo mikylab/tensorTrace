@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>TensorTrace: Neural Network Visualization Tool</title>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;600;700&family=Inter:wght@300;400;500;600&display=swap" rel="stylesheet">
+<script>(function(){try{if(localStorage.getItem('tt-theme')==='dark')document.documentElement.setAttribute('data-theme','dark');}catch(e){}})();</script>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header>
+  <div class="logo">Tensor<span>Trace</span></div>
+  <div class="header-meta">neural network tool <span id="appVersion" style="color:var(--muted);font-family:var(--mono);font-size:10px;"></span></div>
+  <div class="header-controls">
+    <button class="btn" id="themeToggle" onclick="toggleTheme()" title="Switch to dark theme" aria-label="Toggle theme">☀</button>
+    <select class="preset-select" title="load a prebuilt architecture" onchange="if(this.value)loadPreset(this.value);">
+      <option value="" selected>▾ Examples</option>
+      <optgroup label="Basics">
+        <option value="linear">Linear classifier</option>
+        <option value="mlp">MLP (2 hidden layers)</option>
+        <option value="autoencoder">Autoencoder</option>
+      </optgroup>
+      <optgroup label="Convolutional">
+        <option value="cnn">CNN (1 conv block)</option>
+        <option value="deep_cnn">Deep CNN (2 conv blocks)</option>
+        <option value="resnet">ResNet residual block</option>
+      </optgroup>
+      <optgroup label="GAN">
+        <option value="gan_d">GAN discriminator</option>
+        <option value="gan_g">GAN generator</option>
+      </optgroup>
+      <optgroup label="With a loss (trainable)">
+        <option value="clf_loss">Classifier + CrossEntropyLoss</option>
+        <option value="reg_loss">Regression + MSELoss</option>
+        <option value="binary_loss">Binary + BCEWithLogitsLoss</option>
+      </optgroup>
+    </select>
+    <button class="btn" onclick="openImportModal()">Import PyTorch</button>
+    <button class="btn" onclick="openExportModal()">Export PyTorch</button>
+    <button class="btn danger" onclick="clearNetwork()">Clear</button>
+    <button class="btn run" onclick="runForward()" title="run the forward + backward pass (Shift+Enter)">▶ Run Forward</button>
+  </div>
+</header>
+
+<div class="workspace">
+  <!-- LEFT SIDEBAR -->
+  <div class="sidebar">
+    <!-- Input source -->
+    <div class="input-section">
+      <div class="sidebar-label">Input</div>
+      <div class="input-mode-tabs">
+        <button class="imt active" id="imt-random" onclick="setInputMode('random')" title="Feed a random N(0,1) tensor of the shape below. Works with every example.">Random</button>
+        <button class="imt" id="imt-image" onclick="setInputMode('image')" title="Feed a real picture as a [1,C,H,W] tensor. Only fits networks that start with a Conv/pool layer.">Image</button>
+        <button class="imt" id="imt-manual" onclick="setInputMode('manual')" title="Hand-set the input shape and fill. You're responsible for matching the first layer.">Shape</button>
+      </div>
+      <div id="input-random-ui">
+        <div class="shape-row">
+          <span>shape:</span>
+          <input class="shape-input" id="inputShape" value="4, 8" />
+        </div>
+        <div class="shape-row" style="margin-top:5px;">
+          <span>seed:</span>
+          <input class="shape-input" id="seedInput" value="42" style="width:60px;" />
+          <button class="btn" style="padding:2px 7px;font-size:10px;" onclick="randomizeWeights()">↻</button>
+        </div>
+      </div>
+      <div id="input-image-ui" style="display:none;">
+        <div class="image-drop-zone" id="imageDropZone"
+             onclick="document.getElementById('imageFileInput').click()"
+             ondragover="imgDragOver(event)" ondrop="imgDrop(event)" ondragleave="imgDragLeave(event)">
+          <div id="imageDropContent">
+            <div class="img-hint">Click or drop image<br><span style="color:var(--muted);font-size:9px;">jpg/png → tensor [1,C,H,W]</span></div>
+          </div>
+        </div>
+        <input type="file" id="imageFileInput" accept="image/*" style="display:none" onchange="loadImageFile(this)">
+        <div id="channelSelectWrap" style="display:none;">
+          <div class="channel-select">
+            <span style="font-family:var(--mono);font-size:9px;color:var(--muted);margin-right:2px;">ch:</span>
+            <button class="ch-btn active" id="ch-rgb" onclick="setChannel('rgb')">RGB</button>
+            <button class="ch-btn" id="ch-gray" onclick="setChannel('gray')">Gray</button>
+            <button class="ch-btn" id="ch-r" onclick="setChannel('r')">R</button>
+            <button class="ch-btn" id="ch-g" onclick="setChannel('g')">G</button>
+            <button class="ch-btn" id="ch-b" onclick="setChannel('b')">B</button>
+          </div>
+          <div class="img-badge" id="imgShapeBadge"></div>
+        </div>
+      </div>
+      <div id="input-manual-ui" style="display:none;">
+        <div class="shape-row">
+          <span>shape:</span>
+          <input class="shape-input" id="manualShape" value="1, 3, 16, 16" />
+        </div>
+        <div class="shape-row" style="margin-top:4px;">
+          <span>fill:</span>
+          <select style="font-family:var(--mono);font-size:10px;background:var(--panel2);border:1px solid var(--border2);color:var(--text);border-radius:3px;padding:2px 4px;" id="manualFill">
+            <option value="randn">N(0,1)</option>
+            <option value="uniform">U(-1,1)</option>
+            <option value="ones">ones</option>
+            <option value="zeros">zeros</option>
+            <option value="arange">arange</option>
+          </select>
+        </div>
+      </div>
+      <div class="input-hint" id="inputHint"></div>
+    </div>
+
+    <!-- Layer palette -->
+    <div class="sidebar-section" style="padding:8px 10px;">
+      <div class="sidebar-label">Layer Library</div>
+      <input type="text" class="palette-filter" id="paletteFilter" placeholder="filter layers (drag to canvas)" oninput="filterPalette(this.value)" aria-label="Filter layers">
+    </div>
+    <div class="layer-palette" id="layerPalette"></div>
+
+    <!-- Changelog + Undo (Phase 2, Feature C) -->
+    <div class="changelog-panel">
+      <div class="changelog-header" id="changelogHeader" onclick="toggleChangelog()">
+        <span class="cl-caret">▾</span> Changelog
+        <span class="changelog-count" id="changelogCount">0</span>
+      </div>
+      <div class="changelog-list" id="changelogList" style="display:none;"></div>
+    </div>
+  </div>
+
+  <!-- CENTER CANVAS -->
+  <div class="canvas-area">
+    <div class="canvas-toolbar">
+      <button class="btn icon-btn" id="sidebarToggle" onclick="toggleSidebar()" title="Hide the layer sidebar" aria-label="Toggle sidebar">⟨</button>
+      <span style="font-family:var(--mono);font-size:10px;color:var(--muted);">network</span>
+      <span id="networkSummary" style="font-family:var(--mono);font-size:10px;color:var(--shape);"></span>
+      <div style="margin-left:auto;display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px;row-gap:6px;align-items:center;">
+        <!-- Compare menu: fork + quick A/B presets + run/exit, condensed into one dropdown -->
+        <div class="tool-menu-wrap">
+          <button class="btn" id="compareMenuBtn" style="font-size:10px;" onclick="toggleToolMenu('compareMenu',event)" title="fork the network and compare two variants side by side">⑂ Compare ▾</button>
+          <div class="tool-menu" id="compareMenu">
+            <button class="tm-item" id="forkBtn" onclick="closeToolMenus();forkToCompare()" title="clone this network into Slot B and compare side by side">⑂ Fork to Compare</button>
+            <div class="tm-sub">⚡ Quick compare (fork &amp; tweak Slot B)</div>
+            <button class="tm-item" onclick="closeToolMenus();applyQuickCompare('stride')">stride 1 vs 3</button>
+            <button class="tm-item" onclick="closeToolMenus();applyQuickCompare('kernel')">kernel 3 vs 5</button>
+            <button class="tm-item" onclick="closeToolMenus();applyQuickCompare('dropout')">dropout 0 vs 0.5</button>
+            <button class="tm-item" onclick="closeToolMenus();applyQuickCompare('bn')">BN on vs off</button>
+            <button class="tm-item" onclick="closeToolMenus();applyQuickCompare('relu')">ReLU vs LeakyReLU</button>
+            <button class="tm-item run" id="runBothBtn" style="display:none;" onclick="closeToolMenus();runBoth()">▶▶ Run Both</button>
+            <button class="tm-item" id="exitCompareBtn" style="display:none;" onclick="closeToolMenus();exitCompare()">Exit Compare</button>
+          </div>
+        </div>
+        <!-- More menu: block tools + canvas view toggles -->
+        <div class="tool-menu-wrap">
+          <button class="btn" id="moreMenuBtn" style="font-size:10px;" onclick="toggleToolMenu('moreMenu',event)" title="block tools &amp; canvas view options">⋯ More ▾</button>
+          <div class="tool-menu" id="moreMenu">
+            <button class="tm-item" id="repeatBtn" onclick="closeToolMenus();openRepeatModal()" title="clone a run of layers onto the end as a new stage, re-dimensioned to chain from the current output">⟳ Repeat block</button>
+            <button class="tm-item" id="autoRunBtn" onclick="toggleAutoRun()" title="re-run the forward pass automatically after every edit">⟳ Auto-run: off</button>
+            <button class="tm-item" id="densityToggle" onclick="toggleCanvasDensity()" title="collapse layers to a compact row; click any layer to expand it">☰ Skinny: off</button>
+            <button class="tm-item" id="dataflowToggle" onclick="toggleDataflowLane()" title="show a vertical thumbnail lane next to the canvas, one tile per layer">▤ Dataflow: off</button>
+          </div>
+        </div>
+        <span style="width:1px;height:16px;background:var(--border2);"></span>
+        <button class="btn" style="font-size:10px;" onclick="moveStep(-1)" title="previous layer (← arrow)">◀ Prev</button>
+        <span class="step-indicator" id="stepIndicator" style="padding:0 8px;">–</span>
+        <button class="btn" style="font-size:10px;" onclick="moveStep(1)" title="next layer (→ arrow)">Next ▶</button>
+        <span style="width:1px;height:16px;background:var(--border2);"></span>
+        <button class="btn icon-btn" id="inspectorToggle" onclick="toggleInspector()" title="Hide the inspector" aria-label="Toggle inspector">⟩</button>
+      </div>
+    </div>
+    <div class="network-canvas"
+         ondragover="handleDragOver(event)"
+         ondrop="handleDrop(event)"
+         ondragleave="handleDragLeave(event)">
+      <div class="drop-zone" id="dropZone">
+        <div class="drop-hint">← drag layers here to build your network</div>
+      </div>
+      <div class="compare-wrap" id="compareWrap" style="display:none;">
+        <div class="compare-col slot-a">
+          <div class="compare-col-head">SLOT A</div>
+          <div class="drop-zone" id="dropZoneA"></div>
+        </div>
+        <div class="compare-col slot-b">
+          <div class="compare-col-head">SLOT B</div>
+          <div class="drop-zone" id="dropZoneB"></div>
+        </div>
+      </div>
+    </div>
+    <div class="suggest-bar" id="suggestBar" style="display:none;"></div>
+  </div>
+
+  <!-- VERTICAL DATAFLOW LANE: thumbnails aligned to each canvas layer block -->
+  <div class="dataflow-lane" id="dataflowLane">
+    <div class="dataflow-lane-resizer" id="dataflowResizer" title="Drag to resize the dataflow lane"></div>
+    <div class="df-input-row" id="dataflowInputRow" onclick="openWalk(0)"></div>
+    <div class="dataflow-lane-spacer" id="dataflowSpacer"></div>
+    <div class="dataflow-lane-body" id="dataflowLaneBody"></div>
+  </div>
+
+  <!-- RIGHT INSPECTOR -->
+  <div class="inspector">
+    <div class="insp-resizer" id="inspResizer" title="Drag to resize the inspector"></div>
+    <div class="inspector-tabs">
+      <div class="tab active" id="tab-layer" onclick="setTab('layer')" title="walk through the selected layer: how it computes, its gradient, and its weight update">LAYER</div>
+      <div class="tab" id="tab-model" onclick="setTab('model')" title="details: whole-model gradient flow, plus the selected layer's raw tensors and PyTorch code">DETAILS</div>
+      <div class="tab" id="tab-train" onclick="setTab('train')" title="fit a real, auto-generated task and watch the loss (and accuracy) curve">TRAIN</div>
+    </div>
+    <div class="inspector-body" id="inspectorBody">
+      <div class="empty-inspector">
+        <div class="empty-icon">⊡</div>
+        <div>Run the forward pass, then click a layer to walk through it</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Edge handles to reopen a collapsed panel (shown only when collapsed) -->
+  <button class="panel-reveal left" id="revealSidebar" onclick="toggleSidebar()" title="Show the layer sidebar" aria-label="Show sidebar">⟩</button>
+  <button class="panel-reveal right" id="revealInspector" onclick="toggleInspector()" title="Show the inspector" aria-label="Show inspector">⟨</button>
+</div>
+
+<!-- PyTorch Import modal (Phase 2, Feature A) -->
+<div class="modal-overlay" id="importModal" onclick="if(event.target===this)closeImportModal()">
+  <div class="modal">
+    <div class="modal-head">
+      <div>
+        <div class="modal-title">Import PyTorch</div>
+        <div class="modal-sub">paste a full nn.Module class (read in forward() order), an nn.Sequential, a __init__, or a bare layer list</div>
+      </div>
+      <button class="modal-x" onclick="closeImportModal()">×</button>
+    </div>
+    <div class="import-warn-banner" id="importWarnBanner" style="display:none;"></div>
+    <div class="modal-body">
+      <div class="import-hint">
+        Recognized: <code>nn.Linear</code>, <code>nn.Conv2d</code>, <code>nn.ReLU</code>,
+        <code>nn.LeakyReLU</code>, <code>nn.Sigmoid</code>, <code>nn.Tanh</code>,
+        <code>nn.Softmax</code>, <code>nn.Flatten</code>, <code>nn.BatchNorm1d/2d</code>,
+        <code>nn.Dropout</code>, <code>nn.MaxPool2d</code>, <code>nn.AvgPool2d</code>,
+        <code>nn.CrossEntropyLoss</code>, <code>nn.MSELoss</code>, <code>nn.L1Loss</code>,
+        <code>nn.SmoothL1Loss</code>, <code>nn.BCELoss</code>, <code>nn.BCEWithLogitsLoss</code>,
+        <code>nn.NLLLoss</code>, <code>nn.KLDivLoss</code>. Unsupported layers are skipped.
+        Paste a whole <code>class Net(nn.Module)</code> and the layers are ordered by
+        how <code>forward()</code> calls them (functional ops like <code>F.relu</code>,
+        <code>F.max_pool2d</code>, <code>x.view(…)</code> included).
+      </div>
+      <textarea class="import-textarea" id="importTextarea" spellcheck="false" placeholder="class Net(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv1 = nn.Conv2d(1, 32, kernel_size=3, padding=1)
+        self.pool  = nn.MaxPool2d(2, 2)
+        self.fc1   = nn.Linear(32 * 8 * 8, 128)
+        self.fc2   = nn.Linear(128, 10)
+    def forward(self, x):
+        x = self.pool(F.relu(self.conv1(x)))
+        x = x.view(x.size(0), -1)
+        x = F.relu(self.fc1(x))
+        return self.fc2(x)"></textarea>
+      <div class="import-foot">
+        <div class="import-error" id="importError"></div>
+        <button class="btn" onclick="closeImportModal()">Cancel</button>
+        <button class="btn run" onclick="doImport()">Import</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Zoom lightbox: enlarge any heatmap (feature map / Linear vector / weight matrix) -->
+<div class="modal-overlay" id="zoomModal" onclick="if(event.target===this)closeZoom()">
+  <div class="modal zoom">
+    <div class="modal-head">
+      <div>
+        <div class="modal-title" id="zoomTitle">Heatmap</div>
+        <div class="modal-sub" id="zoomSub"></div>
+      </div>
+      <button class="modal-x" onclick="closeZoom()">×</button>
+    </div>
+    <div class="modal-body">
+      <div class="zoom-canvas-wrap"><canvas id="zoomCanvas"></canvas></div>
+      <div class="cmap-legend" style="margin-top:10px;">
+        <div class="cmap-bar"></div>
+        <div class="cmap-scale"><span id="zoomMin">low</span><span>→</span><span id="zoomMax">high</span></div>
+      </div>
+      <div class="zoom-meta" id="zoomMeta"></div>
+    </div>
+  </div>
+</div>
+
+<!-- Layer walkthrough: enlarge a filmstrip stage + step through the whole pipeline -->
+<div class="modal-overlay" id="walkModal" onclick="if(event.target===this)closeWalk()">
+  <div class="modal walk">
+    <div class="modal-head">
+      <div>
+        <div class="modal-title" id="walkTitle">Layer</div>
+        <div class="modal-sub" id="walkSub"></div>
+      </div>
+      <button class="modal-x" onclick="closeWalk()">×</button>
+    </div>
+    <div class="modal-body">
+      <div class="walk-grid">
+        <div class="walk-visual">
+          <div class="walk-canvas-wrap"><canvas id="walkCanvas"></canvas></div>
+          <div class="cmap-legend" id="walkLegend" style="margin-top:8px;">
+            <div class="cmap-bar"></div>
+            <div class="cmap-scale"><span id="walkMin">low</span><span>→</span><span id="walkMax">high</span></div>
+          </div>
+        </div>
+        <div class="walk-concept" id="walkConcept"></div>
+      </div>
+      <div class="walk-nav">
+        <button class="btn" id="walkPrev" onclick="walkStep(-1)">◀ Prev</button>
+        <div class="walk-count" id="walkCount"></div>
+        <button class="btn" id="walkNext" onclick="walkStep(1)">Next ▶</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Architecture export: a runnable nn.Module rebuilt from the current canvas -->
+<div class="modal-overlay" id="exportModal" onclick="if(event.target===this)closeExportModal()">
+  <div class="modal">
+    <div class="modal-head">
+      <div>
+        <div class="modal-title">Export PyTorch</div>
+        <div class="modal-sub">a runnable nn.Module rebuilt from the current canvas, ready to paste into a notebook</div>
+      </div>
+      <button class="modal-x" onclick="closeExportModal()">×</button>
+    </div>
+    <div class="modal-body">
+      <textarea class="import-textarea" id="exportTextarea" spellcheck="false" readonly></textarea>
+      <div class="import-foot">
+        <div class="import-error" id="exportNote" style="color:var(--value);"></div>
+        <button class="btn" onclick="closeExportModal()">Close</button>
+        <button class="btn run" onclick="copyExport()">Copy to clipboard</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Repeat block: clone a run of layers onto the end as a new stage, re-dimensioned to chain -->
+<div class="modal-overlay" id="repeatModal" onclick="if(event.target===this)closeRepeatModal()">
+  <div class="modal">
+    <div class="modal-head">
+      <div>
+        <div class="modal-title">Repeat block</div>
+        <div class="modal-sub">clone a run of layers onto the end as a new stage, re-dimensioned so its input chains from the network's current output</div>
+      </div>
+      <button class="modal-x" onclick="closeRepeatModal()">×</button>
+    </div>
+    <div class="modal-body">
+      <div class="repeat-grid">
+        <label class="rb-field"><span>from layer</span><select id="repeatStart" onchange="repeatPreview()"></select></label>
+        <label class="rb-field"><span>to layer</span><select id="repeatEnd" onchange="repeatPreview()"></select></label>
+        <label class="rb-field"><span>new in dim</span><input id="repeatIn" type="number" oninput="" title="auto-filled to chain from the current output; edit if you want" /></label>
+        <label class="rb-field"><span>new out dim</span><input id="repeatOut" type="number" title="the output width of the repeated block" /></label>
+      </div>
+      <div class="repeat-summary" id="repeatSummary"></div>
+      <div class="repeat-note" id="repeatNote"></div>
+      <label class="rb-check"><input type="checkbox" id="repeatAsStage" checked /> add as a new stage</label>
+      <div class="import-foot">
+        <button class="btn" onclick="closeRepeatModal()">Cancel</button>
+        <button class="btn run" onclick="doRepeatBlock()">Repeat onto end</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="statusbar">
+  <div id="sbLayers">layers: 0</div>
+  <div id="sbStatus"><span class="sb-ok">●</span> ready</div>
+  <div id="sbShape"></div>
+  <div style="margin-left:auto;" id="sbLoss"></div>
+</div>
+
+<!-- app logic, split into components and loaded in source order (see docs/component-refactor-plan.md).
+     Classic scripts share one global scope, so inline on*= handlers and cross-file references keep working.
+     This ordered list is the single source of truth for load order; tests/run-tests.mjs reads it. -->
+<script src="js/01-core.js"></script>
+<script src="js/02-layer-defs.js"></script>
+<script src="js/03-train-data.js"></script>
+<script src="js/04-teaching-docs.js"></script>
+<script src="js/05-optimizers.js"></script>
+<script src="js/06-concepts-stats.js"></script>
+<script src="js/07-state.js"></script>
+<script src="js/08-canvas.js"></script>
+<script src="js/09-engine.js"></script>
+<script src="js/10-inspector.js"></script>
+<script src="js/11-mathviz.js"></script>
+<script src="js/12-heatmap.js"></script>
+<script src="js/13-optim.js"></script>
+<script src="js/14-train.js"></script>
+<script src="js/15-train-view.js"></script>
+<script src="js/16-format-step.js"></script>
+<script src="js/17-presets.js"></script>
+<script src="js/18-compare.js"></script>
+<script src="js/19-guidance.js"></script>
+<script src="js/20-pytorch-import.js"></script>
+<script src="js/21-shell.js"></script>
+</body>
+</html>
