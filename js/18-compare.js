@@ -92,7 +92,94 @@ function predictShape(type, params, inShape) {
     return [B, C, Math.floor((H-K)/S)+1, Math.floor((W-K)/S)+1];
   }
   if (type==='Flatten') { const [B,...rest]=inShape; return [B, rest.reduce((a,b)=>a*b,1)]; }
+  if (type==='Embedding') { const [B,S]=inShape; return [B, S===undefined?1:S, p('embedding_dim')]; }
+  if (type==='Patchify') {
+    const [N,C,H,W]=inShape, P=p('patch_size');
+    if (!P || H%P || W%P) return null;
+    return [N, (H/P)*(W/P), C*P*P];
+  }
   return [...inShape]; // shape-preserving layers
+}
+
+// Why a layer can't accept a given input shape, or null if it can. predictShape
+// answers "what comes out" and is deliberately forgiving; this answers "would it
+// even run", catching what predictShape lets through silently — a Linear whose
+// in_features don't match the incoming width, a Conv2d handed a 2-D tensor. The
+// input panel uses it to decide whether a mode fits before promising it does.
+function shapeError(type, params, inShape) {
+  if (!inShape) return 'no input shape';
+  const p = k => parseInt(params[k]);
+  const R = inShape.length, last = inShape[R-1];
+  const dims = `[${inShape.join('×')}]`;
+  if (['Conv2d','MaxPool2d','AvgPool2d','BatchNorm2d','InstanceNorm2d','Patchify'].includes(type) && R !== 4)
+    return `${type} needs a 4-D [N,C,H,W] tensor, got ${dims}`;
+  if (type === 'Conv2d' && inShape[1] !== p('in_channels'))
+    return `Conv2d is set to ${p('in_channels')} input channels but got ${inShape[1]}`;
+  if (type === 'Patchify') {
+    const P = p('patch_size');
+    if (!P) return 'Patchify needs a patch_size';
+    if (inShape[2] % P || inShape[3] % P)
+      return `Patchify(${P}) needs height and width divisible by ${P}, got ${inShape[2]}×${inShape[3]}`;
+  }
+  if (type === 'Linear') {
+    if (R !== 2 && R !== 3) return `Linear needs a 2-D [B,features] or 3-D [B,S,D] tensor, got ${dims}`;
+    if (last !== p('in_features')) return `Linear is set to ${p('in_features')} input features but got ${last}`;
+  }
+  if (type === 'BatchNorm1d') {
+    if (R !== 2) return `BatchNorm1d needs a 2-D [B,features] tensor, got ${dims}`;
+    if (last !== p('num_features')) return `BatchNorm1d is set to ${p('num_features')} features but got ${last}`;
+  }
+  if (type === 'Embedding' && R !== 2)
+    return `Embedding needs a 2-D [B,S] tensor of token ids, got ${dims}`;
+  if (type === 'ScaledDotProductAttention') {
+    if (R !== 3) return `attention needs a 3-D [B,S,D] tensor, got ${dims}`;
+    if (last !== p('embed_dim')) return `attention is set to embed_dim ${p('embed_dim')} but got ${last}`;
+  }
+  if (type === 'LayerNorm' && last !== p('normalized_shape'))
+    return `LayerNorm is set to ${p('normalized_shape')} but the last dim is ${last}`;
+  return null;
+}
+
+// Walk a whole network's shapes without running it. Returns the output shape, or
+// the index and reason of the first layer that rejects its input. This is the
+// dry run behind "would an image fit this network?" — see imageProbe.
+//
+// Residual merges need history, not just the running shape: Add pulls its
+// shortcut from trace[idx - skip], and trace[0] is the network input, so hist[j]
+// here is the input for j=0 and layer j-1's output after that. A skip that
+// reaches past the start is an identity in the engine, so it's not an error.
+function chainShape(net, shape) {
+  let s = shape ? [...shape] : null;
+  const hist = [s];
+  for (let i = 0; i < net.length; i++) {
+    const {type, params} = net[i];
+    const err = shapeError(type, params, s);
+    if (err) return {shape: null, failIdx: i, error: err};
+    if (type === 'Add') {
+      const src = hist[i - parseInt(params.skip)];
+      if (src && String(src) !== String(s))
+        return {shape: null, failIdx: i,
+                error: `residual can't add [${src.join('×')}] to [${s.join('×')}] — a skip connection needs both sides to match`};
+    }
+    s = predictShape(type, params, s);
+    if (!s) return {shape: null, failIdx: i, error: `${type} can't take that shape`};
+    hist.push(s);
+  }
+  return {shape: s, failIdx: -1, error: null};
+}
+
+// Largest patch-divisible size for an image about to be fed to a Patchify net.
+// Patchify needs H and W to be multiples of patch_size, but images are resized
+// to fit in 32² preserving aspect ratio, so a 4:3 photo lands on 32×24 (fine) or
+// 32×21 (not). Trim the remainder — at most patch_size-1 pixels off the right
+// and bottom — instead of failing the run. Networks without a Patchify are
+// unaffected.
+function patchCrop(H, W, net) {
+  let P = 0;
+  for (const l of net) if (l.type === 'Patchify') { P = parseInt(l.params.patch_size) || 0; break; }
+  if (P < 1) return [H, W];
+  const h = Math.floor(H/P)*P, w = Math.floor(W/P)*P;
+  return (h >= P && w >= P) ? [h, w] : [H, W];
 }
 
 // ── Phase 4 pure logic (PyTorch export / receptive field / distributions) ──
@@ -125,8 +212,75 @@ function layerCtor(type, p) {
     case 'BCEWithLogitsLoss':return `nn.BCEWithLogitsLoss()`;
     case 'NLLLoss':         return `nn.NLLLoss()`;
     case 'KLDivLoss':       return `nn.KLDivLoss(reduction='batchmean')`;
+    case 'LayerNorm':       return `nn.LayerNorm(${p.normalized_shape})`;
+    case 'Embedding':       return `nn.Embedding(${p.num_embeddings}, ${p.embedding_dim})`;
+    case 'ScaledDotProductAttention': return `SelfAttention(${p.embed_dim}, ${p.num_heads})`;
+    case 'PositionalEncoding':        return `PositionalEncoding(${p.embed_dim})`;
+    case 'Patchify':        return `Patchify(${p.patch_size})`;
     default:                return `nn.${type}()`;
   }
+}
+
+// Three of the transformer layers have no one-line nn. equivalent. Note that
+// nn.MultiheadAttention IS a real layer, but it returns an (output, weights)
+// tuple and needs batch_first=True, so it cannot sit inside an nn.Sequential.
+const ATTN_HELPERS = {
+  SelfAttention: `class SelfAttention(nn.Module):
+    """PyTorch has no nn. layer for this: nn.MultiheadAttention returns a
+    tuple, so it cannot go inside nn.Sequential."""
+    def __init__(self, d_model, n_heads):
+        super().__init__()
+        self.h = n_heads
+        self.wq = nn.Linear(d_model, d_model, bias=False)
+        self.wk = nn.Linear(d_model, d_model, bias=False)
+        self.wv = nn.Linear(d_model, d_model, bias=False)
+        self.wo = nn.Linear(d_model, d_model, bias=False)
+
+    def forward(self, x):
+        B, S, D = x.shape
+        shape = (B, S, self.h, D // self.h)
+        q = self.wq(x).view(shape).transpose(1, 2)
+        k = self.wk(x).view(shape).transpose(1, 2)
+        v = self.wv(x).view(shape).transpose(1, 2)
+        y = F.scaled_dot_product_attention(q, k, v)
+        return self.wo(y.transpose(1, 2).reshape(B, S, D))`,
+
+  PositionalEncoding: `class PositionalEncoding(nn.Module):
+    """PyTorch has no nn. layer for this; this is the standard implementation."""
+    def __init__(self, d_model, max_len=512):
+        super().__init__()
+        pos = torch.arange(max_len).unsqueeze(1)
+        div = torch.exp(torch.arange(0, d_model, 2) * (-math.log(10000.0) / d_model))
+        pe = torch.zeros(max_len, d_model)
+        pe[:, 0::2] = torch.sin(pos * div)
+        pe[:, 1::2] = torch.cos(pos * div)
+        self.register_buffer('pe', pe.unsqueeze(0))
+
+    def forward(self, x):
+        return x + self.pe[:, :x.size(1)]`,
+
+  Patchify: `class Patchify(nn.Module):
+    """PyTorch has no nn. layer for this; unfold is the idiomatic way."""
+    def __init__(self, patch):
+        super().__init__()
+        self.p = patch
+
+    def forward(self, x):
+        p = self.p
+        x = x.unfold(2, p, p).unfold(3, p, p)
+        return x.permute(0, 2, 3, 1, 4, 5).flatten(1, 2).flatten(2)`,
+};
+
+function ATTN_HELPER_SRC(types) {
+  const need = [];
+  if (types.indexOf('ScaledDotProductAttention') >= 0) need.push('SelfAttention');
+  if (types.indexOf('PositionalEncoding') >= 0) need.push('PositionalEncoding');
+  if (types.indexOf('Patchify') >= 0) need.push('Patchify');
+  if (!need.length) return '';
+  return '# ── helper modules ──────────────────────────────────────────\n'
+       + '# Collapse this block: the model itself is below.\n\n'
+       + need.map(n => ATTN_HELPERS[n]).join('\n\n')
+       + '\n\n# ── end helper modules ──────────────────────────────────────\n\n';
 }
 
 // Generate a complete, runnable nn.Module class from a network (array of
@@ -137,10 +291,18 @@ function exportPytorch(net, className='Net') {
   const body = net.filter(l=>!LOSS_LAYERS[l.type]);
   const loss = net.find(l=>LOSS_LAYERS[l.type]);
 
+  // Layers with no one-line nn. equivalent ship as helper classes above the
+  // model. They need math (the positional table) and F (the attention call).
+  const helpers = ATTN_HELPER_SRC(net.map(l=>l.type));
+  const head = helpers
+    ? ['import math', 'import torch', 'import torch.nn as nn',
+       'import torch.nn.functional as F', '', helpers.replace(/\n$/, '')]
+    : ['import torch', 'import torch.nn as nn', ''];
+
   // Residual connections can't live in an nn.Sequential — emit named submodules
   // plus an explicit forward() that recreates the skip adds.
   if (body.some(l=>l.type==='Add')) {
-    const L = ['import torch', 'import torch.nn as nn', '',
+    const L = [...head,
                `class ${className}(nn.Module):`, '    def __init__(self):', '        super().__init__()'];
     body.forEach((l,i)=>{ if (l.type!=='Add') L.push(`        self.l${i} = ${layerCtor(l.type, l.params)}`); });
     if (loss) L.push(`        self.criterion = ${layerCtor(loss.type, loss.params)}`);
@@ -157,7 +319,7 @@ function exportPytorch(net, className='Net') {
     return L.join('\n');
   }
 
-  const L = ['import torch', 'import torch.nn as nn', '',
+  const L = [...head,
              `class ${className}(nn.Module):`, '    def __init__(self):',
              '        super().__init__()', '        self.net = nn.Sequential('];
   const staged = body.some(l => l.stage > 1);   // emit "# stage N" dividers when grouped

@@ -447,14 +447,21 @@ function renderLayerWalkthrough(body, t, layer, def) {
   const computeAccent = mode==='upd' ? 'var(--c-weight)' : mode==='bwd' ? 'var(--c-grad)' : 'var(--c-data)';
 
   // FEATURE MAPS — spatial layers only (Conv / Pool / 2-D activations).
-  const maps=tensorMapsHTML(t, layer);
+  // Attention has no spatial maps; its per-head S×S matrices take the same slot.
+  const maps = layer.type==='ScaledDotProductAttention'
+    ? attnMapsHTML(layer, t)
+    : tensorMapsHTML(t, layer);
 
   const isFinal = currentStep===network.length-1;
   // The left-rail tick on each beat encodes the DATA ROLE it concerns, so the
   // walkthrough reads as one colored thread: green builds activations, amber is
   // the gradient, purple is the weight update. (Chrome stays graphite elsewhere.)
+  const isAttn = layer.type==='ScaledDotProductAttention';
   const mapsPhase = maps
-    ? tphase('maps','Feature maps','what the activations look like', maps, 'var(--c-data)')
+    ? tphase('maps',
+        isAttn ? 'Attention maps' : 'Feature maps',
+        isAttn ? 'who looks at whom, one matrix per head' : 'what the activations look like',
+        maps, 'var(--c-data)')
     : '';
   body.innerHTML = `
     <div class="trace-pos">

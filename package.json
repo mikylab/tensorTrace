@@ -1,6 +1,6 @@
 {
   "name": "tensortrace",
-  "version": "2.28.0",
+  "version": "2.30.0",
   "description": "Single-file browser tool for dissecting neural network forward/backward passes.",
   "private": true,
   "scripts": {

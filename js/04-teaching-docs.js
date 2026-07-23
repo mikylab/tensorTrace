@@ -103,6 +103,56 @@ const PARAM_DOCS = {
       decrease:'smaller β → switches to L1 sooner, more robust to outliers, closer to L1Loss.',
       formula:'0.5·r²/β if |r|<β else |r|−0.5β', range:'1.0 (default)' },
   },
+  LayerNorm: {
+    normalized_shape: { what:'Feature width normalized over. Must equal the tensor\'s last dim.',
+      increase:'wider tokens → more numbers averaged per row, so the statistics are steadier.',
+      decrease:'narrower tokens → mean and variance are estimated from fewer values, so they jump around more.',
+      formula:'γ, β : [normalized_shape]', range:'matched to the last dim' },
+    eps: { what:'Small constant added under the square root so a constant row can\'t divide by zero.',
+      increase:'larger ε → gentler normalization, output pulled toward zero.',
+      decrease:'smaller ε → truer normalization, but risks blowing up on a near-constant row.',
+      formula:'x̂ = (x−μ)/√(σ²+ε)', range:'1e-5 (default)' },
+  },
+  ScaledDotProductAttention: {
+    embed_dim: { what:'Width of each token vector in and out. Must match the incoming last dim.',
+      increase:'wider tokens → more capacity, and all four projections grow as embed_dim².',
+      decrease:'narrower tokens → cheaper, but each head gets a thinner slice to work in.',
+      formula:'Wq,Wk,Wv,Wo : [embed_dim, embed_dim]', range:'divisible by num_heads' },
+    num_heads: { what:'How many attention patterns are computed independently, side by side.',
+      increase:'more heads → more patterns learned at once, but each head is narrower (dₕ = embed_dim/num_heads), so a single head sees less.',
+      decrease:'fewer heads → each head is wider and more expressive, but there are fewer distinct patterns to specialize.',
+      formula:'dₕ = embed_dim / num_heads (must divide evenly)', range:'1, 2, 4, 8' },
+    causal: { what:'Hide future tokens, so position i can only attend to positions ≤ i.',
+      increase:'on → the upper triangle of every attention row is exactly zero. This is what makes a decoder able to generate text left to right.',
+      decrease:'off → every token sees the whole sequence, which is what an encoder (like BERT or a ViT) wants.',
+      formula:'mask j > i before the softmax', range:'true / false' },
+  },
+  Embedding: {
+    num_embeddings: { what:'Vocabulary size: how many distinct token ids the table holds.',
+      increase:'bigger vocab → more words representable, and the table grows linearly.',
+      decrease:'smaller vocab → fewer parameters, but ids outside 0..N−1 are an error.',
+      formula:'W : [num_embeddings, embedding_dim]', range:'matched to your tokenizer' },
+    embedding_dim: { what:'Width of the vector each token id maps to.',
+      increase:'wider vectors → more room to encode meaning, more parameters.',
+      decrease:'narrower vectors → cheaper, but distinct words get crowded together.',
+      formula:'params = num_embeddings · embedding_dim', range:'16 … 1024 typical' },
+  },
+  PositionalEncoding: {
+    embed_dim: { what:'Token width the position table is built for. Must match the incoming last dim.',
+      increase:'wider tokens → more sinusoid frequencies, so positions are told apart more finely.',
+      decrease:'narrower tokens → fewer frequencies available to distinguish positions.',
+      formula:'PE[pos,2i] = sin(pos / 10000^(2i/D))', range:'matched to embed_dim' },
+    max_len: { what:'Longest sequence the table is precomputed for.',
+      increase:'longer sequences supported, at the cost of a slightly bigger (non-learnable) buffer.',
+      decrease:'smaller buffer, but sequences past this length have no encoding.',
+      formula:'table : [max_len, embed_dim]', range:'≥ your longest input' },
+  },
+  Patchify: {
+    patch_size: { what:'Side of the square patch each token is cut from. Must divide both H and W.',
+      increase:'bigger patches → fewer, coarser tokens (attention gets cheaper, since cost grows with tokens²), but each token is a wider vector.',
+      decrease:'smaller patches → more, finer tokens: more spatial detail, and attention cost grows quickly.',
+      formula:'S = (H/P)·(W/P) tokens of C·P² features', range:'divides H and W' },
+  },
 };
 
 // ══════════════════════════════════════════════
@@ -198,6 +248,30 @@ const NARRATIVES = {
     `Negative log-likelihood picks out the log-probability of the true class and averages its negative into a scalar (here ${s.lossVal !== undefined ? s.lossVal.toFixed(4) : 'n/a'}). ⚠ It expects log-probabilities, so a LogSoftmax must come first. LogSoftmax + NLLLoss together are exactly CrossEntropyLoss. The gradient is sparse: only the target class's entry gets −1/B.`,
   KLDivLoss: (p, s, ctx) =>
     `KL-divergence measures how far the predicted distribution sits from a target distribution, here ${s.lossVal !== undefined ? s.lossVal.toFixed(4) : 'n/a'} (demo target: uniform). ⚠ Its input must be log-probabilities (log_softmax) and the target a proper distribution summing to 1. It's the loss behind knowledge distillation and variational methods, where you match whole distributions rather than a single hard label.`,
+  LayerNorm: (p, s, ctx) =>
+    `LayerNorm rescaled every token using only its own ${p.normalized_shape} features: subtract that row's mean, divide by that row's standard deviation, then apply the learned γ and β. Outputs here span ${s.min.toFixed(2)} to ${s.max.toFixed(2)} (mean ${s.mean.toFixed(2)}, std ${s.std.toFixed(2)}). The important part is what it did NOT use: no batch statistics at all, so a batch of 1 and a batch of 512 give byte-identical results. BatchNorm cannot promise that, which is why transformers normalize this way.`,
+  ScaledDotProductAttention: (p, s, ctx) => {
+    const a = s.attn;
+    if (!a) return `Attention mixes information between tokens: each one queries all the others and pulls back a weighted blend of their values. Run the network to see the actual attention weights.`;
+    const pct = v => `${(v * 100).toFixed(0)}%`;
+    let txt = `Every one of the ${a.tokens} tokens looked at every other token, ${a.heads} time${a.heads > 1 ? 's over' : ' in'} ${a.heads > 1 ? 'independent heads' : 'a single head'} of ${parseInt(p.embed_dim) / a.heads} dims each. `;
+    txt += `The sharpest single weight is ${pct(a.peak)} (token ${a.peakTok} in head ${a.peakHead}), against ${pct(a.uniform)} if attention were spread perfectly evenly. `;
+    txt += a.offDiag > 0.9 * a.peak && a.offDiag > 1.5 * a.uniform
+      ? `The heaviest off-diagonal weight is ${pct(a.offDiag)}, so tokens really are reading each other rather than mostly attending to themselves. `
+      : `The heaviest off-diagonal weight is only ${pct(a.offDiag)}, so at this point most tokens are still looking mainly at themselves. That is normal before training. `;
+    if (a.flatHeads > 0)
+      txt += `⚠ ${a.flatHeads} of the ${a.heads} heads sit within half a step of uniform everywhere, meaning ${a.flatHeads > 1 ? 'they are' : 'it is'} averaging all tokens equally and contributing almost nothing distinctive. With random weights that is expected; after training it usually means the head is wasted. `;
+    txt += `Open MAPS to compare the heads side by side, or step the compute trace's 8 stages to watch one token's Q, K, V, scores, softmax, and blend in order.`;
+    return txt;
+  },
+  Embedding: (p, s, ctx) =>
+    `The Embedding turned each integer token id into a learned ${p.embedding_dim}-dim vector by copying one row out of its [${p.num_embeddings} × ${p.embedding_dim}] table (${s.paramCount} parameters). No arithmetic happened here at all: this is pure indexing, which is exactly why no gradient can flow back to the input and backprop stops at this layer. Values span ${s.min.toFixed(2)} to ${s.max.toFixed(2)}. Note that the same word anywhere in the sequence produces the identical vector, so until a PositionalEncoding is added, the network literally cannot tell first from last.`,
+  PositionalEncoding: (p, s, ctx) =>
+    `A fixed sine and cosine pattern was added on top of each token, one value per position and dimension, with wavelengths that grow geometrically so no two positions share a signature. Nothing here is learned and the shape is unchanged (outputs now span ${s.min.toFixed(2)} to ${s.max.toFixed(2)}). This is the layer that makes word order mean something: attention treats its input as a set, so without this, shuffling the sentence would just shuffle the answer.`,
+  Patchify: (p, s, ctx) => {
+    const S = s.shapeAfter[1], D = s.shapeAfter[2];
+    return `The [${s.shapeBefore.join('×')}] image was cut into ${S} non-overlapping ${p.patch_size}×${p.patch_size} patches, each flattened into a ${D}-dim vector, giving a [${s.shapeAfter.join('×')}] sequence. No weights and no arithmetic: every pixel was moved exactly once. That is the whole trick behind a Vision Transformer. Once a picture is a sequence of tokens, the identical attention layer that reads a sentence can read it, with nothing about images built in.`;
+  },
 };
 
 // Attach paramDocs + narrative onto each layer def (keeps the per-def v2 contract).

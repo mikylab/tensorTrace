@@ -11,6 +11,8 @@ const PYTORCH_TO_LAYER = {
   'nn.L1Loss':'L1Loss', 'nn.SmoothL1Loss':'SmoothL1Loss',
   'nn.BCELoss':'BCELoss', 'nn.BCEWithLogitsLoss':'BCEWithLogitsLoss',
   'nn.NLLLoss':'NLLLoss', 'nn.KLDivLoss':'KLDivLoss',
+  'nn.LayerNorm':'LayerNorm', 'nn.Embedding':'Embedding',
+  'nn.MultiheadAttention':'ScaledDotProductAttention',
 };
 const POSITIONAL_ARGS = {
   Linear:['in_features','out_features'],
@@ -18,6 +20,9 @@ const POSITIONAL_ARGS = {
   MaxPool2d:['kernel_size','stride'], AvgPool2d:['kernel_size','stride'],
   BatchNorm1d:['num_features'], InstanceNorm2d:['num_features'], Dropout:['p'],
   LeakyReLU:['negative_slope'], Softmax:['dim'], SmoothL1Loss:['beta'],
+  LayerNorm:['normalized_shape'], Embedding:['num_embeddings','embedding_dim'],
+  ScaledDotProductAttention:['embed_dim','num_heads'], Patchify:['patch_size'],
+  PositionalEncoding:['embed_dim'],
 };
 
 // Dimension params that must end up numeric for shapes to compute. When an arg
@@ -26,6 +31,7 @@ const POSITIONAL_ARGS = {
 const PLACEHOLDER_DIM = {
   in_features:64, out_features:64, in_channels:64, out_channels:64,
   num_features:64, kernel_size:3, stride:1, padding:0,
+  normalized_shape:64, num_embeddings:64, embedding_dim:64, embed_dim:64, num_heads:1,
 };
 
 // Convert a Python literal token to a JS value. Evaluates simple int arithmetic

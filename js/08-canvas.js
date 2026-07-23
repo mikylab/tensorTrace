@@ -654,7 +654,7 @@ function selectNode(idx, slot) {
     currentStep=idx;
     renderNetwork();   // repaint both columns so the highlight tracks the active slot
   } else {
-    if (idx!==currentStep) { _mvLine=0; _mvExample=0; _mvChan=0; _mvDir='fwd'; }   // reset trace on layer change
+    if (idx!==currentStep) { _mvLine=0; _mvExample=0; _mvChan=0; _mvStage=0; _mvHead=0; _mvDir='fwd'; }   // reset trace on layer change
     currentStep=idx;
     document.querySelectorAll('#dropZone .net-node').forEach((n,i)=>{
       const isActive=i===idx;

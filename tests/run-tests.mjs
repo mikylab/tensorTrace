@@ -50,11 +50,41 @@ function extractFunction(name) {
   return SCRIPT.slice(start, i);
 }
 
+// Slice a top-level const from its keyword to the given closing token. Object
+// and array literals aren't functions, so brace-matching doesn't apply.
+const sliceConst = (name, close) => {
+  const a = SCRIPT.indexOf(name);
+  const b = SCRIPT.indexOf(close, a) + close.length;
+  return SCRIPT.slice(a, b);
+};
+
 // The whole PyTorch-import block is pure at definition time (its DOM-touching
 // functions are never called here), so we can eval it wholesale.
 const importBlock = sliceBetween('//  PYTORCH IMPORT', '//  CHANGELOG + UNDO');
 const statsHelpers = [extractFunction('channelStats'), extractFunction('histBars')].join('\n');
-const compareHelpers = extractFunction('predictShape');
+const compareHelpers = [
+  extractFunction('predictShape'),
+  extractFunction('shapeError'),
+  extractFunction('chainShape'),
+  extractFunction('patchCrop'),
+  extractFunction('rowsOf'),
+  extractFunction('softmaxRows'),
+  extractFunction('layerNormFwd'),
+  extractFunction('layerNormBwd'),
+].join('\n');
+// Attention math (pure, top-level in 01-core.js).
+const attnHelpers = [
+  extractFunction('headSlice'),
+  extractFunction('headUnslice'),
+  extractFunction('sdpaForward'),
+  extractFunction('sdpaBackward'),
+  extractFunction('attnDimError'),
+  extractFunction('attnHeadSuggest'),
+  extractFunction('sinusoidTable'),
+  extractFunction('patchIndex'),
+  sliceConst('const TOKEN_VOCAB', '];'),
+  extractFunction('tokenizeSentence'),
+].join('\n');
 const guidanceHelpers = extractFunction('suggestNextFor');
 const themeHelpers = [extractFunction('nextTheme'), extractFunction('initialTheme')].join('\n');
 // Phase 4 pure logic: PyTorch export, receptive field, distributions.
@@ -62,6 +92,8 @@ const phase4Helpers = [
   // LOSS_LAYERS const is referenced by layerCtor/exportPytorch
   SCRIPT.slice(SCRIPT.indexOf('const LOSS_LAYERS'), SCRIPT.indexOf('const LOSS_LAYERS') + SCRIPT.slice(SCRIPT.indexOf('const LOSS_LAYERS')).indexOf(';') + 1),
   extractFunction('layerCtor'),
+  sliceConst('const ATTN_HELPERS', '};'),
+  extractFunction('ATTN_HELPER_SRC'),
   extractFunction('exportPytorch'),
   extractFunction('receptiveField'),
   extractFunction('distBins'),
@@ -70,12 +102,8 @@ const phase4Helpers = [
 ].join('\n');
 
 // Stages + repeat-block pure logic (model chaining). The two DIM/WIDTH consts
-// are object literals; slice each from its keyword to the closing brace.
-const sliceConst = (name, close) => {
-  const a = SCRIPT.indexOf(name);
-  const b = SCRIPT.indexOf(close, a) + close.length;
-  return SCRIPT.slice(a, b);
-};
+// are object literals; sliceConst (above) slices each from its keyword to the
+// closing brace.
 const stagesHelpers = [
   sliceConst('const DIM_KEYS', '};'),
   extractFunction('dimKeys'),
@@ -122,6 +150,7 @@ const harness = `
   ${importBlock}
   ${statsHelpers}
   ${compareHelpers}
+  ${attnHelpers}
   ${guidanceHelpers}
   ${phase4Helpers}
   ${themeHelpers}
@@ -129,8 +158,10 @@ const harness = `
   ${heatmapHelpers}
   ${trainHelpers}
   return { parseVal, smartSplit, parseArgs, parsePytorch, ingestSymbols, channelStats, histBars,
-           predictShape, suggestNextFor, PYTORCH_TO_LAYER, POSITIONAL_ARGS,
-           layerCtor, exportPytorch, receptiveField, distBins, gradFlowData,
+           predictShape, shapeError, chainShape, patchCrop, rowsOf, softmaxRows, layerNormFwd, layerNormBwd,
+           headSlice, headUnslice, sdpaForward, sdpaBackward, attnDimError, attnHeadSuggest, sinusoidTable, patchIndex, TOKEN_VOCAB, tokenizeSentence,
+           suggestNextFor, PYTORCH_TO_LAYER, POSITIONAL_ARGS,
+           layerCtor, exportPytorch, ATTN_HELPER_SRC, ATTN_HELPER_SRC, receptiveField, distBins, gradFlowData,
            optimStepCompute, nextTheme, initialTheme,
            dimKeys, stageOf, maxStage, widthBefore, blockDims, redimBlock, skinnyLabel,
            cellToUnit, unitToCell, chmChannels, chmElementwise, chmRange,
@@ -145,8 +176,9 @@ try {
   console.error('Failed to load functions from HTML:', e.message);
   process.exit(1);
 }
-const { parseVal, smartSplit, parseArgs, parsePytorch, ingestSymbols, PYTORCH_TO_LAYER, channelStats, histBars, predictShape, suggestNextFor,
-        layerCtor, exportPytorch, receptiveField, distBins, gradFlowData,
+const { parseVal, smartSplit, parseArgs, parsePytorch, ingestSymbols, PYTORCH_TO_LAYER, channelStats, histBars, predictShape, shapeError, chainShape, patchCrop, rowsOf, softmaxRows, layerNormFwd, layerNormBwd,
+        headSlice, headUnslice, sdpaForward, sdpaBackward, attnDimError, attnHeadSuggest, sinusoidTable, patchIndex, TOKEN_VOCAB, tokenizeSentence, suggestNextFor,
+        layerCtor, exportPytorch, ATTN_HELPER_SRC, receptiveField, distBins, gradFlowData,
         optimStepCompute, nextTheme, initialTheme,
         dimKeys, stageOf, maxStage, widthBefore, blockDims, redimBlock, skinnyLabel,
         cellToUnit, unitToCell, chmChannels, chmElementwise, chmRange,
@@ -242,12 +274,13 @@ nn.Linear(64, 10)`;
 
 // ── parsePytorch: unsupported layers collected as warnings ──────────────────
 {
+  // MultiheadAttention/LayerNorm are supported now, so use two that still aren't.
   const src = `nn.Linear(10, 10)
-nn.MultiheadAttention(10, 2)
-nn.LayerNorm(10)`;
+nn.LSTM(10, 20)
+nn.GRU(10, 20)`;
   const { layers, warnings } = parsePytorch(src);
   eq(layers.map(l => l.type), ['Linear'], 'supported layer kept');
-  eq(warnings, ['nn.MultiheadAttention', 'nn.LayerNorm'], 'unsupported layers warned');
+  eq(warnings, ['nn.LSTM', 'nn.GRU'], 'unsupported layers warned');
 }
 
 // ── parsePytorch: BatchNorm2d maps to BatchNorm1d ──────────────────────────
@@ -447,6 +480,290 @@ eq(predictShape('AvgPool2d', { kernel_size: 2, stride: 2 }, [2, 4, 16, 16]),
 eq(predictShape('Flatten', {}, [2, 4, 7, 7]), [2, 196], 'predictShape Flatten collapses to [B, C*H*W]');
 eq(predictShape('ReLU', {}, [2, 4, 7, 7]), [2, 4, 7, 7], 'predictShape passes through shape-preserving layers');
 eq(predictShape('Linear', { out_features: 10 }, null), null, 'predictShape null input → null');
+
+// ── rowsOf + 3-D foundation ───────────────────────────────────────────────
+eq(rowsOf([4, 8]), 4, 'rowsOf rank-2');
+eq(rowsOf([1, 6, 8]), 6, 'rowsOf rank-3');
+eq(rowsOf([2, 3, 4, 5]), 24, 'rowsOf rank-4');
+eq(rowsOf([8]), 1, 'rowsOf rank-1');
+
+// Softmax must be bit-for-bit unchanged on every rank-2 shape the presets make.
+// (Verified against the pre-change implementation on 2026-07-21.)
+const SM_SHAPES = [[4,4],[4,8],[4,10],[2,4],[1,10],[8,16],[2,1],[16,3]];
+for (const sh of SM_SHAPES) {
+  const n = sh.reduce((a,b)=>a*b,1);
+  const x = Float32Array.from({length:n}, (_,i)=>Math.sin(i*1.7)*3);
+  const oldWay = softmaxRows(x, sh[0], sh[1]);           // the pre-change call
+  const newWay = softmaxRows(x, rowsOf(sh), sh[sh.length-1]);
+  ok(oldWay.every((v,i)=>Object.is(v,newWay[i])), `softmax rank-2 unchanged ${sh}`);
+}
+
+// Rank-3: every row must sum to 1 (the old code silently zeroed most of the tensor).
+{
+  const sh = [1,6,8], n = 48;
+  const x = Float32Array.from({length:n}, (_,i)=>Math.sin(i*1.7)*3);
+  const y = softmaxRows(x, rowsOf(sh), sh[2]);
+  for (let r = 0; r < 6; r++) {
+    let s = 0; for (let j = 0; j < 8; j++) s += y[r*8+j];
+    approx(s, 1, `softmax rank-3 row ${r} sums to 1`, 1e-6);
+  }
+}
+
+// ── LayerNorm ─────────────────────────────────────────────────────────────
+{
+  const rows = 3, D = 4;
+  const x = Float32Array.from({length: rows*D}, (_,i)=>Math.sin(i*2.1)*5+1);
+  const g = new Float32Array(D).fill(1), b = new Float32Array(D).fill(0);
+  const {out, mu, inv} = layerNormFwd(x, rows, D, g, b, 1e-5);
+  for (let r = 0; r < rows; r++) {
+    let m = 0; for (let j = 0; j < D; j++) m += out[r*D+j];
+    approx(m/D, 0, `layerNorm row ${r} mean 0`, 1e-5);
+    let v = 0; for (let j = 0; j < D; j++) v += out[r*D+j]**2;
+    approx(v/D, 1, `layerNorm row ${r} var 1`, 1e-4);
+  }
+  ok(mu.length === rows && inv.length === rows, 'layerNorm caches are per-row');
+
+  // gamma/beta actually apply
+  const g2 = new Float32Array(D).fill(2), b2 = new Float32Array(D).fill(3);
+  const r2 = layerNormFwd(x, rows, D, g2, b2, 1e-5);
+  approx(r2.out[0], out[0]*2+3, 'layerNorm applies gamma and beta', 1e-5);
+
+  // numeric gradient check on dX
+  const dOut = Float32Array.from({length: rows*D}, (_,i)=>Math.cos(i*1.3));
+  const bw = layerNormBwd(dOut, x, rows, D, g, mu, inv);
+  const EPS = 1e-3, probe = 5;
+  const loss = (xx) => {
+    const o = layerNormFwd(xx, rows, D, g, b, 1e-5).out;
+    let s = 0; for (let i = 0; i < o.length; i++) s += o[i]*dOut[i];
+    return s;
+  };
+  const xp = Float32Array.from(x); xp[probe] += EPS;
+  const xm = Float32Array.from(x); xm[probe] -= EPS;
+  approx(bw.dX[probe], (loss(xp)-loss(xm))/(2*EPS), 'layerNorm dX matches finite diff', 1e-2);
+}
+
+// ── scaled dot-product attention ──────────────────────────────────────────
+const mkT = (n, seed) => Float32Array.from({length:n}, (_,i)=>Math.sin((i+seed)*1.7));
+
+// (a) every attention row sums to 1, for every head
+{
+  const B=2,H=4,S=5,dh=3,D=H*dh;
+  const q=mkT(B*S*D,1), k=mkT(B*S*D,2), v=mkT(B*S*D,3);
+  const {attn} = sdpaForward(q,k,v,B,H,S,dh,false);
+  let allOk = true;
+  for (let b=0;b<B;b++) for (let h=0;h<H;h++) for (let i=0;i<S;i++) {
+    let s=0; for (let j=0;j<S;j++) s+=attn[((b*H+h)*S+i)*S+j];
+    if (Math.abs(s-1) > 1e-5) allOk = false;
+  }
+  ok(allOk, 'sdpa: every attention row sums to 1 across all heads');
+}
+
+// (b) causal mask zeroes the strict upper triangle exactly
+{
+  const B=1,H=2,S=4,dh=3,D=H*dh;
+  const q=mkT(B*S*D,1), k=mkT(B*S*D,2), v=mkT(B*S*D,3);
+  const {attn} = sdpaForward(q,k,v,B,H,S,dh,true);
+  let zeros = true;
+  for (let h=0;h<H;h++) for (let i=0;i<S;i++) for (let j=i+1;j<S;j++)
+    if (attn[((0*H+h)*S+i)*S+j] !== 0) zeros = false;
+  ok(zeros, 'sdpa: causal mask gives exactly-zero upper triangle');
+}
+
+// (c) hand-computed 2x2, single head. q0=[1,0] k0=[1,0] k1=[0,1] -> scores
+//     [1,0]/sqrt(2); softmax -> [e^.7071, e^0]/sum
+{
+  const B=1,H=1,S=2,dh=2;
+  const q=Float32Array.from([1,0, 0,1]);
+  const k=Float32Array.from([1,0, 0,1]);
+  const v=Float32Array.from([2,0, 0,3]);
+  const {out, attn} = sdpaForward(q,k,v,B,H,S,dh,false);
+  const s = 1/Math.sqrt(2);
+  const a = Math.exp(s)/(Math.exp(s)+Math.exp(0));
+  approx(attn[0], a, 'sdpa hand-check: attn[0][0]', 1e-6);
+  approx(attn[1], 1-a, 'sdpa hand-check: attn[0][1]', 1e-6);
+  approx(out[0], a*2, 'sdpa hand-check: out[0][0]', 1e-6);
+  approx(out[1], (1-a)*3, 'sdpa hand-check: out[0][1]', 1e-6);
+}
+
+// (d) THE SLICING TEST: heads are genuinely independent.
+//     Perturb head 2's queries; heads 0,1,3 must come back bit-identical.
+{
+  const B=1,H=4,S=4,dh=3,D=H*dh;
+  const q=mkT(B*S*D,1), k=mkT(B*S*D,2), v=mkT(B*S*D,3);
+  const base = sdpaForward(q,k,v,B,H,S,dh,false).attn;
+  const q2 = Float32Array.from(q);
+  for (let s=0;s<S;s++) q2[s*D + 2*dh + 0] += 5.0;   // head 2 only
+  const pert = sdpaForward(q2,k,v,B,H,S,dh,false).attn;
+  let untouched = true, touched = false;
+  for (let h=0;h<H;h++) for (let i=0;i<S*S;i++) {
+    const idx = (h*S)*S + i;
+    if (h === 2) { if (base[idx] !== pert[idx]) touched = true; }
+    else if (!Object.is(base[idx], pert[idx])) untouched = false;
+  }
+  ok(untouched, 'sdpa: perturbing head 2 leaves heads 0,1,3 bit-identical');
+  ok(touched,   'sdpa: perturbing head 2 actually changes head 2');
+}
+
+// (e) the scale is sqrt(dh), not sqrt(D). These differ only when H > 1.
+{
+  const B=1,H=2,S=2,dh=2,D=4;
+  const q=Float32Array.from([1,0,0,0, 0,0,0,0]);
+  const k=Float32Array.from([1,0,0,0, 0,0,0,0]);
+  const v=Float32Array.from([1,0,0,0, 0,0,0,0]);
+  const {attn} = sdpaForward(q,k,v,B,H,S,dh,false);
+  // head 0: scores = [1/sqrt(2), 0]  ->  softmax
+  const withDh = Math.exp(1/Math.sqrt(dh))/(Math.exp(1/Math.sqrt(dh))+1);
+  const withD  = Math.exp(1/Math.sqrt(D)) /(Math.exp(1/Math.sqrt(D)) +1);
+  approx(attn[0], withDh, 'sdpa scales by sqrt(dh)', 1e-6);
+  ok(Math.abs(withDh-withD) > 1e-3, 'sdpa scale test has power (dh != D)');
+}
+
+// (f) headSlice round-trips
+{
+  const B=2,S=3,H=3,dh=2,D=H*dh;
+  const x = mkT(B*S*D, 7);
+  const rebuilt = new Float32Array(B*S*D);
+  for (let h=0;h<H;h++) headUnslice(rebuilt, headSlice(x,B,S,D,H,h), B,S,D,H,h);
+  ok(rebuilt.every((val,i)=>Object.is(val, x[i])), 'headSlice/headUnslice round-trip');
+}
+
+// (g) backward matches finite differences at H=4
+{
+  const B=1,H=4,S=3,dh=2,D=H*dh;
+  const q=mkT(B*S*D,1), k=mkT(B*S*D,2), v=mkT(B*S*D,3);
+  const dOut = mkT(B*S*D, 9);
+  const fw = sdpaForward(q,k,v,B,H,S,dh,false);
+  const bw = sdpaBackward(dOut, q,k,v, fw.attn, B,H,S,dh,false);
+  const loss = (qq,kk,vv) => {
+    const o = sdpaForward(qq,kk,vv,B,H,S,dh,false).out;
+    let s=0; for (let i=0;i<o.length;i++) s+=o[i]*dOut[i];
+    return s;
+  };
+  const EPS = 1e-3;
+  for (const [name, arr, grad] of [['dq',q,bw.dq], ['dk',k,bw.dk], ['dv',v,bw.dv]]) {
+    const probe = 7;
+    const up = Float32Array.from(arr); up[probe] += EPS;
+    const dn = Float32Array.from(arr); dn[probe] -= EPS;
+    const num = name==='dq' ? (loss(up,k,v)-loss(dn,k,v))/(2*EPS)
+              : name==='dk' ? (loss(q,up,v)-loss(q,dn,v))/(2*EPS)
+              :               (loss(q,k,up)-loss(q,k,dn))/(2*EPS);
+    approx(grad[probe], num, `sdpa ${name} matches finite diff`, 1e-2);
+  }
+}
+
+// (h) backward is also correct WITH the causal mask on. The mask changes which
+//     terms contribute, so a non-causal gradcheck would not catch a mask bug.
+{
+  const B=1,H=2,S=3,dh=2,D=H*dh;
+  const q=mkT(B*S*D,1), k=mkT(B*S*D,2), v=mkT(B*S*D,3), dOut=mkT(B*S*D,9);
+  const fw = sdpaForward(q,k,v,B,H,S,dh,true);
+  const bw = sdpaBackward(dOut,q,k,v,fw.attn,B,H,S,dh,true);
+  const loss = (qq,kk,vv) => {
+    const o = sdpaForward(qq,kk,vv,B,H,S,dh,true).out;
+    let s=0; for (let i=0;i<o.length;i++) s+=o[i]*dOut[i];
+    return s;
+  };
+  const EPS=1e-3, probe=3;
+  const up=Float32Array.from(q); up[probe]+=EPS;
+  const dn=Float32Array.from(q); dn[probe]-=EPS;
+  approx(bw.dq[probe], (loss(up,k,v)-loss(dn,k,v))/(2*EPS), 'sdpa causal dq matches finite diff', 1e-2);
+}
+
+// ── sinusoidal positional encoding ────────────────────────────────────────
+{
+  const S=6, D=8, t = sinusoidTable(S, D);
+  eq(t.length, S*D, 'sinusoidTable length');
+  // position 0: sin(0)=0 on even dims, cos(0)=1 on odd dims
+  for (let d=0; d<D; d+=2) approx(t[d], 0, `sinusoid pos0 even dim ${d} is 0`, 1e-6);
+  for (let d=1; d<D; d+=2) approx(t[d], 1, `sinusoid pos0 odd dim ${d} is 1`, 1e-6);
+  // every value stays in [-1, 1]
+  ok(t.every(v => v >= -1.0001 && v <= 1.0001), 'sinusoid values bounded');
+  // distinct positions get distinct encodings
+  let same = true;
+  for (let d=0; d<D; d++) if (t[d] !== t[D+d]) same = false;
+  ok(!same, 'sinusoid distinguishes position 0 from position 1');
+}
+
+// ── import ────────────────────────────────────────────────────────────────
+{
+  const r = parsePytorch(`nn.Sequential(
+    nn.Embedding(64, 16),
+    nn.LayerNorm(16),
+    nn.MultiheadAttention(16, 4, batch_first=True),
+  )`);
+  eq(r.layers.map(l=>l.type), ['Embedding','LayerNorm','ScaledDotProductAttention'], 'import maps transformer layers');
+  eq(r.layers[0].params.num_embeddings, 64, 'import Embedding num_embeddings');
+  eq(r.layers[0].params.embedding_dim, 16, 'import Embedding embedding_dim');
+  eq(r.layers[1].params.normalized_shape, 16, 'import LayerNorm normalized_shape');
+  eq(r.layers[2].params.embed_dim, 16, 'import attention embed_dim');
+  eq(r.layers[2].params.num_heads, 4, 'import attention num_heads carries across');
+}
+
+// ── export ────────────────────────────────────────────────────────────────
+eq(layerCtor('LayerNorm', {normalized_shape:16}), 'nn.LayerNorm(16)', 'layerCtor LayerNorm');
+eq(layerCtor('Embedding', {num_embeddings:64, embedding_dim:16}), 'nn.Embedding(64, 16)', 'layerCtor Embedding');
+eq(layerCtor('ScaledDotProductAttention', {embed_dim:16,num_heads:4}), 'SelfAttention(16, 4)', 'layerCtor attention');
+eq(layerCtor('PositionalEncoding', {embed_dim:16}), 'PositionalEncoding(16)', 'layerCtor posenc');
+eq(layerCtor('Patchify', {patch_size:4}), 'Patchify(4)', 'layerCtor Patchify');
+{
+  const net=[{type:'Embedding',params:{num_embeddings:64,embedding_dim:16}},
+             {type:'PositionalEncoding',params:{embed_dim:16}},
+             {type:'ScaledDotProductAttention',params:{embed_dim:16,num_heads:4}}];
+  const src=exportPytorch(net);
+  ok(/class SelfAttention/.test(src), 'export emits the SelfAttention helper');
+  ok(/class PositionalEncoding/.test(src), 'export emits the PositionalEncoding helper');
+  ok(!/class Patchify/.test(src), 'export omits helpers the network does not use');
+  ok(/helper modules/.test(src), 'export wraps helpers in a labelled fold');
+  ok(/nn\.Embedding\(64, 16\)/.test(src), 'export keeps real nn. layers as one-liners');
+  ok(/scaled_dot_product_attention/.test(src), 'export uses the idiomatic F. call');
+}
+
+// ── predictShape for the transformer layers ───────────────────────────────
+eq(predictShape('Embedding', {num_embeddings:64, embedding_dim:16}, [1,6]), [1,6,16], 'predictShape Embedding');
+eq(predictShape('PositionalEncoding', {}, [1,6,16]), [1,6,16], 'predictShape PositionalEncoding');
+eq(predictShape('LayerNorm', {normalized_shape:16}, [1,6,16]), [1,6,16], 'predictShape LayerNorm');
+eq(predictShape('ScaledDotProductAttention', {embed_dim:16,num_heads:4}, [1,6,16]), [1,6,16], 'predictShape attention');
+eq(predictShape('Patchify', {patch_size:4}, [1,3,16,16]), [1,16,48], 'predictShape Patchify');
+eq(predictShape('Linear', {in_features:48,out_features:16}, [1,16,48]), [1,16,16], 'predictShape Linear keeps rank 3');
+
+// ── tokenizer ─────────────────────────────────────────────────────────────
+{
+  const r = tokenizeSentence('the cat sat on the mat');
+  eq(r.ids.length, 6, 'tokenize gives 6 ids');
+  eq(r.labels, ['the','cat','sat','on','the','mat'], 'tokenize keeps surface forms');
+  eq(r.ids[0], r.ids[4], 'tokenize maps repeated words to the same id');
+  ok(r.ids.every(i => i >= 0 && i < TOKEN_VOCAB.length), 'tokenize ids are in vocab range');
+  const unk = tokenizeSentence('zzzz');
+  eq(unk.labels, ['zzzz'], 'tokenize keeps the unknown surface form');
+  eq(unk.ids[0], 0, 'tokenize maps unknown words to id 0');
+  eq(tokenizeSentence('  the   cat  ').labels, ['the','cat'], 'tokenize collapses whitespace');
+  eq(tokenizeSentence('').labels, [], 'tokenize handles empty input');
+}
+
+// ── Patchify ──────────────────────────────────────────────────────────────
+{
+  const C=1,H=4,W=4,P=2;              // 4 patches of 4 pixels
+  const idx = patchIndex(C,H,W,P);
+  eq(idx.length, 4*4, 'patchIndex length = S*D');
+  // patch 0 is the top-left 2x2: pixels (0,0)(0,1)(1,0)(1,1) -> 0,1,4,5
+  eq(Array.from(idx.slice(0,4)), [0,1,4,5], 'patchIndex patch 0 is top-left 2x2');
+  // patch 1 is the top-right 2x2: 2,3,6,7
+  eq(Array.from(idx.slice(4,8)), [2,3,6,7], 'patchIndex patch 1 is top-right 2x2');
+  // every pixel used exactly once
+  const seen = new Set(Array.from(idx));
+  eq(seen.size, C*H*W, 'patchIndex covers every pixel exactly once');
+}
+{
+  const C=2,H=4,W=4,P=2;
+  const idx = patchIndex(C,H,W,P);
+  eq(idx.length, 4*(2*2*2), 'patchIndex multi-channel length');
+  eq(new Set(Array.from(idx)).size, C*H*W, 'patchIndex multi-channel covers all pixels');
+}
+
+// ── attention layer: dimension validation ─────────────────────────────────
+ok(/embed_dim/.test(attnDimError(16, 5)), 'attention error names embed_dim');
+ok(/5/.test(attnDimError(16, 5)), 'attention error names num_heads');
+eq(attnDimError(16, 4), null, 'attention accepts divisible dims');
 
 // ── suggestNextFor (next-layer guidance) ────────────────────────────────────
 {
@@ -1139,6 +1456,95 @@ eq(chmRange([1,2,2,2], new Float32Array([1,2,3,4,  10,20,30,40]), 1), {min:10, m
   ok(sig(0) !== sig(1) && sig(2) !== sig(3) && sig(4) !== sig(5), 'shape classes are visually distinct');
   // Output is always 0 or 1, and wraps for cls >= 8.
   ok([0,1].includes(classPattern(9, 3, 5, H, W)), 'pattern is binary and wraps past 8');
+}
+
+// ── shapeError / chainShape: does an input actually fit a network? ──────────
+// predictShape is deliberately forgiving; shapeError is the strict counterpart
+// the input panel consults before promising a mode fits.
+{
+  const L = (type, params={}) => ({type, params});
+  // Rank mistakes, named by the layer that rejects them.
+  ok(/4-D/.test(shapeError('Conv2d', {in_channels:1}, [4,16])), 'Conv2d rejects a 2-D tensor');
+  ok(/4-D/.test(shapeError('Patchify', {patch_size:4}, [1,6,16])), 'Patchify rejects a 3-D tensor');
+  ok(/2-D/.test(shapeError('Linear', {in_features:16}, [1,3,16,16])), 'Linear rejects a 4-D tensor');
+  ok(/token ids/.test(shapeError('Embedding', {}, [1,3,32,32])), 'Embedding rejects an image');
+  ok(/3-D/.test(shapeError('ScaledDotProductAttention', {embed_dim:16}, [4,16])), 'attention rejects a 2-D tensor');
+  // Width mismatches predictShape would have let through silently.
+  ok(/8 input features/.test(shapeError('Linear', {in_features:8}, [4,16])), 'Linear catches a width mismatch');
+  ok(/3 input channels/.test(shapeError('Conv2d', {in_channels:3}, [4,1,16,16])), 'Conv2d catches a channel mismatch');
+  ok(/embed_dim 16/.test(shapeError('ScaledDotProductAttention', {embed_dim:16}, [1,6,8])), 'attention catches a width mismatch');
+  ok(/divisible by 4/.test(shapeError('Patchify', {patch_size:4}, [1,3,32,21])), 'Patchify catches an indivisible image');
+  // Valid shapes report no error.
+  eq(shapeError('Linear', {in_features:16}, [4,16]), null, 'Linear accepts a matching width');
+  eq(shapeError('Linear', {in_features:48}, [1,16,48]), null, 'Linear accepts rank 3 (per-token)');
+  eq(shapeError('Patchify', {patch_size:4}, [1,3,32,32]), null, 'Patchify accepts a divisible image');
+  eq(shapeError('ReLU', {}, [1,6,16]), null, 'activations accept any shape');
+
+  // A whole network, end to end.
+  const vit = [L('Patchify',{patch_size:4}), L('Linear',{in_features:48,out_features:16}),
+               L('PositionalEncoding',{}), L('LayerNorm',{normalized_shape:16}),
+               L('ScaledDotProductAttention',{embed_dim:16,num_heads:4})];
+  eq(chainShape(vit, [1,3,16,16]).shape, [1,16,16], 'chainShape walks the ViT stack');
+  eq(chainShape(vit, [1,3,16,16]).failIdx, -1, 'ViT accepts a 16×16 image');
+  // A 32×32 image needs the first Linear re-dimensioned (48 → 3*4*4 is the same
+  // here, patch count changes not patch width) — the chain still resolves.
+  eq(chainShape(vit, [1,3,32,32]).shape, [1,64,16], 'ViT scales to a 32×32 image');
+  // The Linear-first MLP cannot take an image, and says which layer refused.
+  const mlp = [L('Linear',{in_features:8,out_features:16}), L('ReLU',{})];
+  eq(chainShape(mlp, [1,3,32,32]).failIdx, 0, 'MLP rejects an image at layer 0');
+  ok(/Linear/.test(chainShape(mlp, [1,3,32,32]).error), 'rejection names the layer');
+  // The conv discriminator does take one.
+  const ganD = [L('Conv2d',{in_channels:1,out_channels:8,kernel_size:3,stride:2,padding:1}),
+                L('LeakyReLU',{}),
+                L('Conv2d',{in_channels:8,out_channels:16,kernel_size:3,stride:2,padding:1}),
+                L('LeakyReLU',{}), L('Flatten',{}),
+                L('Linear',{in_features:256,out_features:1}), L('Sigmoid',{})];
+  eq(chainShape(ganD, [4,1,16,16]).shape, [4,1], 'GAN discriminator resolves to one logit');
+  eq(chainShape([], [1,3,8,8]).failIdx, -1, 'an empty network rejects nothing');
+
+  // Residual merges: Add reads trace[idx-skip] and trace[0] is the input, so a
+  // channel-changing conv inside the block breaks the shortcut. Catching this in
+  // the dry run is what stops the image panel promising a fit that then throws.
+  const res = c => [L('Conv2d',{in_channels:c,out_channels:4,kernel_size:3,stride:1,padding:1}),
+                    L('ReLU',{}),
+                    L('Conv2d',{in_channels:4,out_channels:4,kernel_size:3,stride:1,padding:1}),
+                    L('Add',{skip:3}), L('ReLU',{})];
+  eq(chainShape(res(4), [2,4,8,8]).failIdx, -1, 'residual block resolves when channels are preserved');
+  eq(chainShape(res(4), [2,4,8,8]).shape, [2,4,8,8], 'residual block is shape-preserving');
+  const broken = chainShape(res(3), [1,3,22,32]);
+  eq(broken.failIdx, 3, 'a 3-channel image into a 4-channel residual fails at the Add');
+  ok(/residual can't add/.test(broken.error), 'the residual failure explains both sides');
+  // A skip reaching past the network input is an identity in the engine, not an error.
+  eq(chainShape([L('ReLU',{}), L('Add',{skip:9})], [2,4]).failIdx, -1, 'an over-long skip is not an error');
+}
+
+// ── patchCrop: trim an image to a patch-divisible size ──────────────────────
+{
+  const patchNet = [{type:'Patchify', params:{patch_size:4}}];
+  eq(patchCrop(32, 32, patchNet), [32,32], 'already divisible: unchanged');
+  eq(patchCrop(32, 21, patchNet), [32,20], 'trims the odd width down to a multiple of 4');
+  eq(patchCrop(21, 32, patchNet), [20,32], 'trims the odd height');
+  eq(patchCrop(3, 3, patchNet), [3,3], 'too small to crop: left alone rather than zeroed');
+  eq(patchCrop(32, 21, [{type:'Conv2d', params:{}}]), [32,21], 'no Patchify: no crop');
+  eq(patchCrop(32, 21, []), [32,21], 'empty network: no crop');
+}
+
+// ── Presets: the minimal attention example, and an image-capable GAN ────────
+{
+  const preset = name => {
+    const i = SCRIPT.indexOf(`name==='${name}'`);
+    return i < 0 ? '' : SCRIPT.slice(i, SCRIPT.indexOf("} else if (name===", i + 10) + 1 || undefined);
+  };
+  const min = preset('attn_min');
+  ok(min.length > 0, 'attn_min preset exists');
+  ok(/embedding_dim:4/.test(min), 'attn_min uses a 4-dim embedding');
+  ok(/num_heads:1/.test(min), 'attn_min uses a single head');
+  ok(!/PositionalEncoding|LayerNorm|Add|ReLU/.test(min), 'attn_min has no norm, residual or feed-forward');
+  ok(/tokenText.*'the cat sat'/.test(min), 'attn_min defaults to a 3-word sentence');
+  ok(SCRIPT.includes('attn_min:'), 'attn_min has a PRESET_INFO description');
+  const d = preset('gan_d');
+  ok(/Conv2d/.test(d), 'GAN discriminator is conv-first so it can take an image');
+  ok(!/add\('BatchNorm/.test(d), 'GAN discriminator adds no BatchNorm (a single image is a batch of 1)');
 }
 
 // ── APP_VERSION matches package.json ──

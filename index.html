@@ -26,6 +26,11 @@
         <option value="deep_cnn">Deep CNN (2 conv blocks)</option>
         <option value="resnet">ResNet residual block</option>
       </optgroup>
+      <optgroup label="Transformer">
+        <option value="attn_min">Attention, minimal (start here)</option>
+        <option value="transformer_block">Transformer</option>
+        <option value="vit">Vision Transformer</option>
+      </optgroup>
       <optgroup label="GAN">
         <option value="gan_d">GAN discriminator</option>
         <option value="gan_g">GAN generator</option>
@@ -51,8 +56,9 @@
       <div class="sidebar-label">Input</div>
       <div class="input-mode-tabs">
         <button class="imt active" id="imt-random" onclick="setInputMode('random')" title="Feed a random N(0,1) tensor of the shape below. Works with every example.">Random</button>
-        <button class="imt" id="imt-image" onclick="setInputMode('image')" title="Feed a real picture as a [1,C,H,W] tensor. Only fits networks that start with a Conv/pool layer.">Image</button>
+        <button class="imt" id="imt-image" onclick="setInputMode('image')" title="Feed a real picture as a [1,C,H,W] tensor. Fits the conv examples, the GAN discriminator and the Vision Transformer.">Image</button>
         <button class="imt" id="imt-manual" onclick="setInputMode('manual')" title="Hand-set the input shape and fill. You're responsible for matching the first layer.">Shape</button>
+        <button class="imt" id="imt-tokens" onclick="setInputMode('tokens')" title="Type a sentence. Words become a [1,S] tensor of token ids, which an Embedding turns into vectors.">Sentence</button>
       </div>
       <div id="input-random-ui">
         <div class="shape-row">
@@ -100,6 +106,12 @@
             <option value="zeros">zeros</option>
             <option value="arange">arange</option>
           </select>
+        </div>
+      </div>
+      <div id="input-tokens-ui" style="display:none;">
+        <div class="shape-row">
+          <span>text:</span>
+          <input class="shape-input" id="tokenText" value="the cat sat on the mat" style="flex:1;" />
         </div>
       </div>
       <div class="input-hint" id="inputHint"></div>

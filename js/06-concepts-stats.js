@@ -136,6 +136,36 @@ const CONCEPTS = {
     expect: 'A single number: zero when the distributions match. Used in distillation and variational methods.',
     knobs: 'None (reduction "batchmean" matches the math).',
   },
+  LayerNorm: {
+    is: 'Normalization along the feature axis: each token is rescaled using only its own numbers.',
+    does: 'For every row it subtracts that row\'s mean and divides by its own standard deviation, then applies a learned scale γ and shift β.',
+    expect: 'Every row centered near 0 with a spread near 1, whatever the row looked like before. The batch size never changes the result, which is exactly why transformers use this instead of BatchNorm.',
+    knobs: 'normalized_shape = the feature width being normalized (must match the last dim) · eps guards against dividing by zero.',
+  },
+  ScaledDotProductAttention: {
+    is: 'The core of a transformer: a layer that lets every token look at every other token and pull in what it needs.',
+    does: 'Each token builds three vectors from itself: a query (what am I looking for), a key (what do I offer), and a value (what I pass on if chosen). Every query is dotted with every key to score how well they match, the scores are divided by √dₕ and pushed through a softmax so each row becomes weights that sum to 1, and the output for a token is those weights times everyone\'s values. Several heads do all of this independently and side by side, then get concatenated and mixed by one more projection.',
+    expect: 'An S×S attention matrix per head, each row summing to 1. Heads usually specialize: one tracks the neighbouring word, another tracks longer-range structure. Open MAPS to compare them.',
+    knobs: 'embed_dim = the token width · num_heads = how many independent attention patterns (each gets embed_dim/num_heads dims) · causal hides future tokens.',
+  },
+  Embedding: {
+    is: 'A lookup table that turns an integer token id into a learned vector.',
+    does: 'Row id of a [vocab × dim] weight matrix is copied out. There is no arithmetic at all: it is indexing.',
+    expect: 'The same word always gives the same vector, so repeated tokens produce identical rows until a PositionalEncoding tells them apart. Backprop stops here, because there is no gradient through an integer index.',
+    knobs: 'num_embeddings = vocabulary size (ids must be 0..N-1) · embedding_dim = how wide each token vector is.',
+  },
+  PositionalEncoding: {
+    is: 'A fixed pattern of sines and cosines added on top of the token vectors.',
+    does: 'Adds one value per position and per dimension, using wavelengths that grow geometrically, so every position gets its own signature. Nothing is learned.',
+    expect: 'The shape is unchanged, but two identical tokens at different positions are now different vectors. Attention on its own is order-blind, so this is what makes word order mean anything.',
+    knobs: 'embed_dim must match the token width · max_len bounds how long a sequence can be.',
+  },
+  Patchify: {
+    is: 'The bridge from a picture to a sequence: it cuts the image into square patches.',
+    does: 'Slices a [N,C,H,W] image into (H/P)·(W/P) non-overlapping P×P patches and flattens each one into a single C·P² vector, giving a [N, patches, features] tensor.',
+    expect: 'A 3-D token tensor, the exact shape attention wants. No learnable weights: it is pure rearrangement, and it is what lets the same attention layer read an image and a sentence.',
+    knobs: 'patch_size must divide both H and W. Bigger patches mean fewer, coarser tokens.',
+  },
 };
 
 // ══════════════════════════════════════════════
@@ -178,7 +208,36 @@ function computeStats(t, layer) {
     shapeBefore: t.inShape || [],
     shapeAfter: t.outShape || [],
     lossVal: t.lossVal,
+    attn: attnStats(t, layer),
   };
+}
+
+// Live attention statistics the narrative reads: how peaked the sharpest row is,
+// whether any head has flattened out to near-uniform (a head doing no work), and
+// how much weight actually leaves the diagonal (tokens looking at each other at
+// all, rather than just at themselves). Null for every non-attention layer.
+function attnStats(t, layer) {
+  const w = layer && layer.weights;
+  if (!w || !w._attn || layer.type !== 'ScaledDotProductAttention') return null;
+  const H = parseInt(layer.params.num_heads), S = t.inShape[1];
+  if (!H || !S) return null;
+  const uniform = 1 / S;
+  let peak = -Infinity, peakTok = 0, peakHead = 0;   // largest single weight
+  let offDiag = 0, flatHeads = 0;
+  for (let h = 0; h < H; h++) {
+    let maxDev = 0;                                   // how far this head strays from uniform
+    for (let i = 0; i < S; i++) {
+      for (let j = 0; j < S; j++) {
+        const v = w._attn[(h * S + i) * S + j];
+        if (v > peak) { peak = v; peakTok = i; peakHead = h; }
+        if (i !== j && v > offDiag) offDiag = v;
+        const dev = Math.abs(v - uniform);
+        if (dev > maxDev) maxDev = dev;
+      }
+    }
+    if (maxDev < 0.5 * uniform) flatHeads++;          // never deviates much from 1/S
+  }
+  return { heads: H, tokens: S, peak, peakTok, peakHead, offDiag, flatHeads, uniform };
 }
 
 function buildCtx(idx) { return buildCtxFor(network, idx); }

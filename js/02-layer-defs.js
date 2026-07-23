@@ -15,13 +15,9 @@ const LAYER_DEFS = {
       return {W, b};
     },
     forward(x, shape, p, w) {
-      const [B] = shape;
+      const B = rowsOf(shape);   // (B,S,D) is row-major (B*S, D), so one loop covers both
       const inF = parseInt(p.in_features), outF = parseInt(p.out_features);
-      // y = x @ W.T + b  →  x:[B,inF] @ W.T:[inF,outF]
-      const out = matmul(x, w.W, B, inF, outF);  // W stored as [outF,inF], matmul as x:[B,inF] * W_T
-      // Actually W is [outF,inF], we want x @ W^T = matmul(x, W^T)
-      // Since W is row-major [outF,inF], W^T has shape [inF,outF] but same data layout
-      // Recompute properly:
+      // y = x @ W.T + b
       const out2 = new Float32Array(B * outF);
       for (let i=0;i<B;i++)
         for (let j=0;j<outF;j++) {
@@ -29,10 +25,11 @@ const LAYER_DEFS = {
           for (let k=0;k<inF;k++) acc += x[i*inF+k] * w.W[j*inF+k];
           out2[i*outF+j] = acc;
         }
-      return { data: out2, shape: [B, outF] };
+      const outShape = [...shape]; outShape[outShape.length-1] = outF;
+      return { data: out2, shape: outShape };
     },
     backward(dOut, xIn, inShape, p, w) {
-      const [B] = inShape;
+      const B = rowsOf(inShape);
       const inF = parseInt(p.in_features), outF = parseInt(p.out_features);
       // dX = dOut @ W  (dOut:[B,outF] @ W:[outF,inF])
       const dX = new Float32Array(B * inF);
@@ -170,12 +167,12 @@ const LAYER_DEFS = {
     desc:'eˣⁱ / Σeˣʲ along dim',
     makeWeights(){return {};},
     forward(x, shape, p) {
-      const B=shape[0], C=shape[1]||x.length;
+      const C = shape[shape.length-1], B = rowsOf(shape);
       const out = softmaxRows(x, B, C);
       return {data:out, shape:[...shape]};
     },
     backward(dOut, xIn, inShape, p, w, fwdOut) {
-      const B=inShape[0], C=inShape[1]||dOut.length;
+      const C = inShape[inShape.length-1], B = rowsOf(inShape);
       const dX = new Float32Array(dOut.length);
       for (let i=0;i<B;i++) {
         let dot=0;
@@ -186,11 +183,214 @@ const LAYER_DEFS = {
     },
     equation(){ return {
       forward:`sᵢ = exp(xᵢ) / Σⱼ exp(xⱼ)`,
-      dims:`operates row-wise on [B, C]`,
+      dims:`operates row-wise on the last dim`,
       backward:`∂L/∂xᵢ = sᵢ·(δᵢ − Σⱼ sⱼδⱼ)   (Jacobian contracted with δ)`,
       note:`⚠ Don't use before nn.CrossEntropyLoss: it includes softmax internally`
     };},
     pytorch(p){ return `<span class="ct">nn</span>.<span class="cf">Softmax</span>(dim=<span class="cn">${p.dim}</span>)\n<span class="cc"># or: F.softmax(x, dim=${p.dim})</span>`; }
+  },
+
+  LayerNorm: {
+    group:'Normalization', color:'#f472b6',
+    defaultParams:{ normalized_shape:8, eps:'1e-5' },
+    desc:'Normalize each token over its own features',
+    makeWeights(p) {
+      const D = parseInt(p.normalized_shape);
+      return { gamma:new Float32Array(D).fill(1), beta:new Float32Array(D).fill(0) };
+    },
+    forward(x, shape, p, w) {
+      const D = shape[shape.length-1], eps = parseFloat(p.eps);
+      const r = layerNormFwd(x, rowsOf(shape), D, w.gamma, w.beta, eps);
+      w._mu = r.mu; w._inv = r.inv;
+      return {data:r.out, shape:[...shape]};
+    },
+    backward(dOut, xIn, inShape, p, w) {
+      const D = inShape[inShape.length-1];
+      const r = layerNormBwd(dOut, xIn, rowsOf(inShape), D, w.gamma, w._mu, w._inv);
+      return {dX:r.dX, dW:r.dGamma, db:r.dBeta};
+    },
+    equation(p){ return {
+      forward:`ŷ = γ · (x − μ) / √(σ²+ε) + β`,
+      dims:`μ, σ² over the LAST dim (per token)  γ,β∈[${p.normalized_shape}]`,
+      backward:`∂L/∂γ = Σ δ·x̂,  ∂L/∂β = Σ δ\n∂L/∂x = (1/σ)·(δγ − mean(δγ) − x̂·mean(δγ·x̂))`,
+      note:`Unlike BatchNorm, this uses no batch statistics: each token normalizes itself, so batch size never changes the result. That is why transformers use it.`
+    };},
+    pytorch(p){ return `<span class="ct">nn</span>.<span class="cf">LayerNorm</span>(<span class="cn">${p.normalized_shape}</span>)\n<span class="cc"># γ (weight): ones, β (bias): zeros</span>\n<span class="cc"># eps=${p.eps}</span>\n<span class="cc"># normalizes over the last dim, per token</span>`; }
+  },
+
+  ScaledDotProductAttention: {
+    group:'Attention', color:'#38bdf8',
+    defaultParams:{ embed_dim:16, num_heads:4, causal:false },
+    desc:'softmax(QKᵀ/√dₕ)·V: tokens look at each other',
+    makeWeights(p) {
+      const D = parseInt(p.embed_dim);
+      const mk = () => { const a = new Float32Array(D*D); for (let i=0;i<a.length;i++) a[i]=kaiming(D); return a; };
+      return { Wq:mk(), Wk:mk(), Wv:mk(), Wo:mk() };
+    },
+    forward(x, shape, p, w) {
+      if (shape.length !== 3)
+        throw new Error(`attention needs a 3-D [B,S,D] tensor, got [${shape.join('×')}]. Put an Embedding or Patchify in front.`);
+      const D = parseInt(p.embed_dim), H = parseInt(p.num_heads);
+      const err = attnDimError(D, H); if (err) throw new Error(err);
+      if (shape[2] !== D)
+        throw new Error(`attention embed_dim is ${D} but the incoming tensor's last dim is ${shape[2]}; they must match`);
+      const B = shape[0], S = shape[1], dh = D/H;
+      const proj = (M) => {
+        const o = new Float32Array(B*S*D);
+        for (let r = 0; r < B*S; r++)
+          for (let j = 0; j < D; j++) {
+            let acc = 0;
+            for (let c = 0; c < D; c++) acc += x[r*D+c] * M[j*D+c];
+            o[r*D+j] = acc;
+          }
+        return o;
+      };
+      const q = proj(w.Wq), k = proj(w.Wk), v = proj(w.Wv);
+      const r = sdpaForward(q, k, v, B, H, S, dh, p.causal===true||p.causal==='true');
+      const out = new Float32Array(B*S*D);
+      for (let rw = 0; rw < B*S; rw++)
+        for (let j = 0; j < D; j++) {
+          let acc = 0;
+          for (let c = 0; c < D; c++) acc += r.out[rw*D+c] * w.Wo[j*D+c];
+          out[rw*D+j] = acc;
+        }
+      w._q=q; w._k=k; w._v=v; w._attn=r.attn; w._ctx=r.out;   // cached for the compute trace
+      return {data:out, shape:[B,S,D]};
+    },
+    backward(dOut, xIn, inShape, p, w) {
+      const D = parseInt(p.embed_dim), H = parseInt(p.num_heads);
+      const B = inShape[0], S = inShape[1], dh = D/H, N = B*S;
+      // through Wo
+      const dCtx = new Float32Array(N*D), dWo = new Float32Array(D*D);
+      for (let r = 0; r < N; r++)
+        for (let j = 0; j < D; j++) {
+          const g = dOut[r*D+j];
+          for (let c = 0; c < D; c++) { dCtx[r*D+c] += g*w.Wo[j*D+c]; dWo[j*D+c] += g*w._ctx[r*D+c]; }
+        }
+      const bw = sdpaBackward(dCtx, w._q, w._k, w._v, w._attn, B, H, S, dh, p.causal===true||p.causal==='true');
+      // through Wq/Wk/Wv back to x
+      const dX = new Float32Array(N*D);
+      const dWq = new Float32Array(D*D), dWk = new Float32Array(D*D), dWv = new Float32Array(D*D);
+      const acc = (dProj, M, dM) => {
+        for (let r = 0; r < N; r++)
+          for (let j = 0; j < D; j++) {
+            const g = dProj[r*D+j];
+            for (let c = 0; c < D; c++) { dX[r*D+c] += g*M[j*D+c]; dM[j*D+c] += g*xIn[r*D+c]; }
+          }
+      };
+      acc(bw.dq, w.Wq, dWq); acc(bw.dk, w.Wk, dWk); acc(bw.dv, w.Wv, dWv);
+      w._dWq=dWq; w._dWk=dWk; w._dWv=dWv;
+      return {dX, dW:dWq, db:null};
+    },
+    equation(p){
+      const D=parseInt(p.embed_dim), H=parseInt(p.num_heads), dh=H?D/H:D;
+      return {
+        forward:`Q,K,V = x·Wqᵀ, x·Wkᵀ, x·Wvᵀ\nA = softmax(Q·Kᵀ / √${dh})\ny = (A·V)·Woᵀ`,
+        dims:`x:[B,S,${D}]  ${H} head${H>1?'s':''} of ${dh} dims  A:[B,${H},S,S]`,
+        backward:`∂L/∂A = δ·Vᵀ,  ∂L/∂V = Aᵀ·δ\n∂L/∂scores = A ⊙ (∂L/∂A − Σⱼ A·∂L/∂A)   (softmax Jacobian)`,
+        note:`The scale is √dₕ = √${dh}, the PER-HEAD width, not √${D}. Without it the dot products grow with dimension, the softmax saturates, and gradients vanish.`
+      };
+    },
+    pytorch(p){ return `<span class="cc"># no single nn. layer: attention returns a tuple,</span>\n<span class="cc"># so it cannot sit inside nn.Sequential</span>\n<span class="cf">F</span>.<span class="cf">scaled_dot_product_attention</span>(q, k, v)\n<span class="cc"># q,k,v reshaped to [B, ${p.num_heads}, S, ${parseInt(p.embed_dim)/parseInt(p.num_heads)}]</span>\n<span class="cc"># equivalent: nn.MultiheadAttention(${p.embed_dim}, ${p.num_heads}, batch_first=True)</span>`; }
+  },
+
+  Embedding: {
+    group:'Attention', color:'#a78bfa',
+    defaultParams:{ num_embeddings:64, embedding_dim:16 },
+    desc:'token ID → learned vector (a lookup table)',
+    makeWeights(p) {
+      const N=parseInt(p.num_embeddings), D=parseInt(p.embedding_dim);
+      const W=new Float32Array(N*D);
+      for (let i=0;i<W.length;i++) W[i]=kaiming(D);
+      return {W};
+    },
+    forward(x, shape, p, w) {
+      const N=parseInt(p.num_embeddings), D=parseInt(p.embedding_dim);
+      const B=shape[0], S=shape.length>1?shape[1]:1;
+      const out=new Float32Array(B*S*D);
+      for (let i=0;i<B*S;i++) {
+        const id=Math.round(x[i]);
+        if (id<0||id>=N) throw new Error(`token id ${id} is outside the vocab of ${N}; ids must be 0..${N-1}`);
+        for (let d=0;d<D;d++) out[i*D+d]=w.W[id*D+d];
+      }
+      w._ids=Array.from({length:B*S},(_,i)=>Math.round(x[i]));
+      return {data:out, shape:[B,S,D]};
+    },
+    // No gradient flows to an integer index, so dX is null. dW is a scatter-add:
+    // a token used twice accumulates both positions' gradients into its row.
+    backward(dOut, xIn, inShape, p, w) {
+      const N=parseInt(p.num_embeddings), D=parseInt(p.embedding_dim);
+      const dW=new Float32Array(N*D);
+      for (let i=0;i<w._ids.length;i++) {
+        const id=w._ids[i];
+        for (let d=0;d<D;d++) dW[id*D+d]+=dOut[i*D+d];
+      }
+      return {dX:null, dW};
+    },
+    equation(p){ return {
+      forward:`y[b,s] = W[ x[b,s] ]   (row lookup)`,
+      dims:`x:[B,S] of ints  W:[${p.num_embeddings},${p.embedding_dim}]  y:[B,S,${p.embedding_dim}]`,
+      backward:`∂L/∂W[id] = Σ δ over every position that used id\n∂L/∂x = none: you cannot differentiate through an integer index`,
+      note:`This is the only layer with no input gradient, so backprop stops here. A token appearing twice gets both gradients summed into its row.`
+    };},
+    pytorch(p){ return `<span class="ct">nn</span>.<span class="cf">Embedding</span>(<span class="cn">${p.num_embeddings}</span>, <span class="cn">${p.embedding_dim}</span>)\n<span class="cc"># weight: [${p.num_embeddings}, ${p.embedding_dim}]</span>\n<span class="cc"># input must be dtype=torch.long</span>`; }
+  },
+
+  PositionalEncoding: {
+    group:'Attention', color:'#818cf8',
+    defaultParams:{ max_len:64, embed_dim:16 },
+    desc:'add a fixed position signal so order matters',
+    makeWeights(){ return {}; },
+    forward(x, shape, p, w) {
+      if (shape.length !== 3)
+        throw new Error(`PositionalEncoding needs a 3-D [B,S,D] tensor, got [${shape.join('×')}]`);
+      const B=shape[0], S=shape[1], D=shape[2];
+      const t=sinusoidTable(S, D);
+      const out=new Float32Array(x.length);
+      for (let b=0;b<B;b++) for (let s=0;s<S;s++) for (let d=0;d<D;d++)
+        out[(b*S+s)*D+d] = x[(b*S+s)*D+d] + t[s*D+d];
+      w._table=t;
+      return {data:out, shape:[...shape]};
+    },
+    backward(dOut) { return {dX:new Float32Array(dOut)}; },
+    equation(p){ return {
+      forward:`y[pos,2i]   = x + sin(pos / 10000^(2i/D))\ny[pos,2i+1] = x + cos(pos / 10000^(2i/D))`,
+      dims:`shape unchanged; the table is [S, D] and has no learnable weights`,
+      backward:`∂L/∂x = δ   (adding a constant passes gradient straight through)`,
+      note:`Attention alone is order-blind: shuffle the tokens and you get the same answer shuffled. This is what breaks that symmetry.`
+    };},
+    pytorch(){ return `<span class="cc"># no built-in nn. layer; standard implementation:</span>\n<span class="cf">x</span> = x + self.pe[:, :x.size(<span class="cn">1</span>)]\n<span class="cc"># pe registered as a buffer, not a parameter</span>`; }
+  },
+
+  Patchify: {
+    group:'Attention', color:'#2dd4bf',
+    defaultParams:{ patch_size:4 },
+    desc:'cut an image into patches → a sequence of tokens',
+    makeWeights(){ return {}; },
+    forward(x, shape, p, w) {
+      if (shape.length !== 4)
+        throw new Error(`Patchify needs a 4-D [N,C,H,W] image tensor, got [${shape.join('×')}]`);
+      const [N,C,H,W2]=shape, P=parseInt(p.patch_size);
+      if (H%P || W2%P)
+        throw new Error(`patch_size ${P} does not divide the image ${H}×${W2}. Pick a size that divides both, or resize the input.`);
+      const S=(H/P)*(W2/P), D=C*P*P, idx=patchIndex(C,H,W2,P);
+      const out=new Float32Array(N*S*D), img=C*H*W2;
+      for (let n=0;n<N;n++) for (let i=0;i<S*D;i++) out[n*S*D+i]=x[n*img+idx[i]];
+      w._idx=idx; w._img=img;
+      return {data:out, shape:[N,S,D]};
+    },
+    backward(dOut, xIn, inShape, p, w) {
+      const dX=new Float32Array(xIn.length), n0=inShape[0], len=w._idx.length;
+      for (let n=0;n<n0;n++) for (let i=0;i<len;i++) dX[n*w._img+w._idx[i]] += dOut[n*len+i];
+      return {dX};
+    },
+    equation(p){ return {
+      forward:`[N,C,H,W] → [N, (H/${p.patch_size})·(W/${p.patch_size}), C·${p.patch_size}²]`,
+      dims:`each ${p.patch_size}×${p.patch_size} patch flattens into one token vector`,
+      backward:`∂L/∂x = scatter δ back to the pixels each patch came from`,
+      note:`No learnable weights: this is pure reshaping. It is what lets the SAME attention layer read an image and a sentence.`
+    };},
+    pytorch(p){ return `<span class="cc"># no built-in nn. layer; standard ViT patching:</span>\n<span class="cf">x</span> = x.unfold(<span class="cn">2</span>, <span class="cn">${p.patch_size}</span>, <span class="cn">${p.patch_size}</span>).unfold(<span class="cn">3</span>, <span class="cn">${p.patch_size}</span>, <span class="cn">${p.patch_size}</span>)\n<span class="cf">x</span> = x.permute(<span class="cn">0</span>,<span class="cn">2</span>,<span class="cn">3</span>,<span class="cn">1</span>,<span class="cn">4</span>,<span class="cn">5</span>).flatten(<span class="cn">1</span>,<span class="cn">2</span>).flatten(<span class="cn">2</span>)`; }
   },
 
   Flatten: {

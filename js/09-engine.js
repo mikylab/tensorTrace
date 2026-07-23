@@ -79,6 +79,7 @@ function runForward() {
       t.gradIn=gr.dX;
       if (gr.dW) t.dW=gr.dW;     // ∂L/∂weight  (also ∂L/∂γ for norm layers)
       if (gr.db) t.db=gr.db;     // ∂L/∂bias    (also ∂L/∂β for norm layers)
+      if (!gr.dX) break;   // Embedding has no input gradient: backprop stops here
       gradOut=gr.dX;
     } catch(e) { console.warn('backward error',type,e); }
   }

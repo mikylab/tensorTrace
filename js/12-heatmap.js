@@ -544,6 +544,27 @@ function computeHeatClick(e){
 // Reads top-to-bottom and scrolls vertically, so nothing runs off the right edge.
 function mathVizHTML(d){
   const C=d.cols||{}, aCls=d.aRole==='grad'?'num-grad':'num-data', accCls=d.accClass||'';
+  // A short label/value list: used where a stage is one number, not a reduction.
+  if(d.kind==='scalar'){
+    const rows=d.rows.map((r,i)=>
+      `<div class="ldg-row ldg-scalar${i===d.rows.length-1?' ldg-out':''}">
+        <span class="lc-k">${r.label}</span>
+        <span class="num num-data">${mvNum(r.val)}</span>
+      </div>`).join('');
+    return mvCard(d, `<div class="ledger"><div class="ledger-scroll">${rows}</div></div>`);
+  }
+  // One attention row as labelled bars, so "sums to 1" is visible, not asserted.
+  if(d.kind==='attnrow'){
+    let mx=0; for(const r of d.row) if(r.weight>mx) mx=r.weight;
+    const bars=d.row.map(r=>
+      `<div class="attnbar-row" title="attends to ${r.label}: ${r.weight.toFixed(4)}">
+        <span class="attnbar-lbl">${r.label}</span>
+        <span class="attnbar-track"><span class="attnbar-fill" style="width:${mx>0?(r.weight/mx*100):0}%"></span></span>
+        <span class="num num-data attnbar-val">${r.weight.toFixed(4)}</span>
+      </div>`).join('');
+    return mvCard(d, `<div class="attnbars">${bars}
+      <div class="attnbar-sum">total = <span class="acc">${d.sum.toFixed(4)}</span></div></div>`);
+  }
   if(d.kind==='reduce'){
     // Pooling has no weight/product columns — a slimmer 3-column ledger.
     const gcls=d.noProd?'ldg-reduce3':'ldg-reduce';
@@ -599,6 +620,7 @@ function mathVizHTML(d){
 
 function mvMax(){
   const d=_mvState.data;
+  if(!d.terms) return 0;                                      // static card: nothing to step
   if(d.kind==='reduce') return d.terms.length + (d.rest?1:0); // final index = bias step
   return d.terms.length-1;
 }
@@ -730,3 +752,71 @@ self.layer.bias.grad    <span class="cc"># [${w.b.length}]</span>`:`<span class=
 }
 function renderCodeTab(body, t, layer, def) { body.innerHTML=codeBlocksHTML(t, layer, def); }
 
+
+// ══════════════════════════════════════════════
+//  ATTENTION MAPS
+// ══════════════════════════════════════════════
+// One S×S map per head, on a shared scale so heads are visually comparable.
+// Caps size: H·S² grows fast and a 64-token sentence would freeze the page.
+const ATTN_MAX_TOKENS = 32, ATTN_MAX_HEADS = 8;
+
+function attnMapData(layer, t){
+  const w=layer.weights;
+  if(!w || !w._attn) return null;
+  const D=parseInt(layer.params.embed_dim), H=parseInt(layer.params.num_heads);
+  const S=t.inShape[1];
+  const truncated = S > ATTN_MAX_TOKENS || H > ATTN_MAX_HEADS;
+  const sn=Math.min(S, ATTN_MAX_TOKENS), hn=Math.min(H, ATTN_MAX_HEADS);
+  const labels=[];
+  for(let i=0;i<sn;i++) labels.push((_tokenLabels && _tokenLabels[i]) || String(i));
+  const maps=[];
+  for(let h=0;h<hn;h++){
+    const m=new Float32Array(sn*sn);
+    for(let i=0;i<sn;i++) for(let j=0;j<sn;j++) m[i*sn+j]=w._attn[(h*S+i)*S+j];
+    maps.push(m);
+  }
+  return {H:hn, S:sn, labels, maps, truncated};
+}
+
+// The grid of per-head maps. Weights are already 0..1 (each row is a softmax),
+// so every head shares one scale and the maps are directly comparable.
+function attnMapsHTML(layer, t){
+  const d=attnMapData(layer, t);
+  if(!d) return '';
+  const cols = d.H===1 ? 1 : d.H<=4 ? 2 : 4;
+  // Cells are 1fr so a 32-token map shrinks to fit, but cap the whole grid at
+  // 34px per column: a 3x3 map in a single-head layout would otherwise stretch
+  // each cell across the panel and look like a colour swatch, not a matrix.
+  const gcol = `grid-template-columns:repeat(${d.S},minmax(0,1fr));max-width:${d.S*34}px`;
+  const esc = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;');
+  const cells=[];
+  for(let h=0;h<d.H;h++){
+    const m=d.maps[h];
+    let rows='';
+    for(let i=0;i<d.S;i++){
+      let tds='';
+      for(let j=0;j<d.S;j++){
+        const v=m[i*d.S+j];
+        const [r,g,b]=jetColor(v);
+        tds+=`<span class="am-cell" style="background:rgb(${r},${g},${b})"
+          title="&quot;${esc(d.labels[i])}&quot; attends to &quot;${esc(d.labels[j])}&quot;: ${v.toFixed(4)}"></span>`;
+      }
+      rows+=`<div class="am-row"><span class="am-rlbl" title="${esc(d.labels[i])}">${esc(d.labels[i])}</span>
+        <span class="am-cells" style="${gcol}">${tds}</span></div>`;
+    }
+    const colLbls=d.labels.map(l=>`<span class="am-clbl" title="${esc(l)}">${esc(l)}</span>`).join('');
+    cells.push(`<div class="am-cell-wrap">
+      <div class="am-head">Head ${h}</div>
+      <div class="am-grid">${rows}
+        <div class="am-row"><span class="am-rlbl"></span>
+          <span class="am-cells" style="${gcol}">${colLbls}</span></div>
+      </div>
+    </div>`);
+  }
+  const trunc = d.truncated
+    ? `<div class="am-note">Showing the first ${ATTN_MAX_TOKENS} tokens and ${ATTN_MAX_HEADS} heads. Larger inputs are trimmed to keep the page responsive.</div>`
+    : '';
+  return `${trunc}
+    <div class="am-wrap" style="grid-template-columns:repeat(${cols},minmax(0,1fr))">${cells.join('')}</div>
+    <div class="am-caption">Each row sums to 1. Row i is what token i attends to. With more than one head, compare the maps: heads usually specialize, one tracking the neighbouring word, another tracking longer-range structure.</div>`;
+}

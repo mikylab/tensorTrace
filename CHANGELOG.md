@@ -9,6 +9,158 @@ No build step and no external runtime dependencies. As of 2.28.0 the app ships a
 under `js/` (loaded in source order by the HTML) — all still opening directly from
 disk via `file://`.
 
+## [2.30.0] — 2026-07-23
+
+### Added
+
+- **`Attention, minimal` example** — the smallest network that is still real
+  attention: three words, four dimensions, one head, and nothing else. No
+  positional encoding, no residual, no LayerNorm, no feed-forward. The whole
+  attention matrix is 3×3, so every weight on the maps panel can be read off and
+  checked by hand against the compute trace. The full `Transformer` example is
+  the same layer wrapped in the machinery that makes it trainable; start with the
+  minimal one and load the other to see what got added.
+
+### Changed
+
+- **The `GAN discriminator` example takes a real image.** It was a stack of
+  `Linear` layers on a flat 16-vector, which meant the one example about telling
+  real pictures from fake ones could not be shown a picture. It is now DCGAN-style
+  — two stride-2 convs, then `Flatten` and a single logit through a sigmoid — so
+  Image mode works on it. No `BatchNorm`: an uploaded image is a batch of one, and
+  normalizing a single sample over the batch subtracts its own mean and emits
+  zeros.
+- **The `Vision Transformer` example takes a real image too.** `Patchify` is a
+  4-D input layer, but the input panel did not know that, so loading the example
+  with a picture already open silently snapped back to a random tensor.
+
+### Fixed
+
+- **Images are trimmed to a patch-divisible size instead of failing.** Pictures
+  are resized to fit in 32² preserving aspect ratio, so a 4:3 photo lands on
+  32×21 — which `Patchify(4)` cannot divide. The tensor is now cropped to the
+  largest multiple of `patch_size` (at most 3 pixels off the right and bottom),
+  and both the shape badge and the input hint say so rather than leaving a
+  mystery shape on screen.
+- **The `ResNet` example no longer breaks when fed an image.** Fitting the
+  example to a 3-channel picture rewrote the first conv's input channels but left
+  its output at 4, so the residual tried to add a 3-channel shortcut to a
+  4-channel tensor and the run died with a console error. Channel-preserving
+  convolutions — exactly the ones a residual block is built from — now keep
+  preserving under the new channel count.
+- **"This mode won't fit" now names the layer that refuses and why.** The input
+  panel used to guess from the first layer's rank alone, so it called any
+  `Linear`-first network incompatible and everything else compatible, which was
+  both too strict and too generous. A new shape dry-run (`shapeError` /
+  `chainShape`) walks the whole network — including residual merges, which need
+  the shape history rather than just the running shape — and the panel reports
+  the first real objection: *"Embedding needs a 2-D [B,S] tensor of token ids,
+  got [1×3×22×32]"*. The same dry-run gates the automatic switch into Image mode,
+  so a network the picture cannot flow through is left alone rather than
+  half-re-dimensioned.
+- **Small attention maps are no longer stretched.** A 3×3 single-head map filled
+  the panel width, turning a matrix into three colour swatches. Cells stay
+  flexible for long sequences but the grid is capped at 34px per column.
+
+## [2.29.0] — 2026-07-23
+
+### Added — transformers: attention, and the four layers around it
+
+- **`ScaledDotProductAttention`** — a real multi-head attention layer, the first
+  layer where information moves *between* positions instead of within one. Every
+  token builds a query, a key, and a value; scores are query-key dot products
+  scaled by √dₕ; a softmax turns each row into weights that sum to 1; the output
+  is a weighted blend of values. `num_heads` is a parameter rather than a separate
+  layer type, so the heads genuinely run in independent `embed_dim/num_heads`-wide
+  slices. Q/K/V/output projections live inside the layer because the network is a
+  linear chain and cannot express attention's fan-out and fan-in. A `causal`
+  option masks future positions for decoder-style behaviour.
+- **`LayerNorm`** — normalizes each token over its own features rather than over
+  the batch. That distinction is the whole reason transformers use it: batch size
+  never changes the result, which BatchNorm cannot promise.
+- **`Embedding`** — a `[vocab × dim]` lookup table turning integer token ids into
+  learned vectors. It is the one layer with no input gradient (you cannot
+  differentiate through an integer index), so backprop now stops cleanly there;
+  its weight gradient is a scatter-add, so a token used twice accumulates both
+  positions into its row.
+- **`PositionalEncoding`** — the fixed sinusoidal table from Vaswani et al. Adds
+  a per-position signal so word order means something; without it attention is
+  order-blind and shuffling the input just shuffles the output.
+- **`Patchify`** — cuts a `[N,C,H,W]` image into `P×P` patches and flattens each
+  into one token, turning a picture into a sequence. No weights, pure
+  rearrangement, and it is what lets the identical attention layer read an image
+  and a sentence.
+
+### Added — an 8-stage compute trace for attention
+
+- The compute player now walks attention in **eight named stages** (Q, K, V, raw
+  scores, the √dₕ scale, softmax, the value blend, and the concat-plus-output
+  projection) with a **head selector** alongside the existing token stepper. Five
+  of the stages reuse the existing dot-product ledger, so the term-by-term Play
+  and Step behaviour is unchanged.
+- Two new card types back the stages that are not reductions: a **scalar** card
+  for the scale step (one number, and the explanation of why dividing by √dₕ is
+  what keeps the softmax out of saturation), and an **attention-row** card that
+  draws the softmax output as labelled bars with the total printed, so "each row
+  sums to 1" is visible rather than asserted.
+
+### Added — per-head attention maps in MAPS
+
+- Selecting an attention layer now renders **one S×S map per head** on a shared
+  colour scale, laid out 1/2/4 columns by head count. Rows and columns are
+  labelled with the actual words when the input came from Sentence mode, and
+  hovering a cell reports which token attends to which, and how strongly. Inputs
+  are trimmed to the first 32 tokens and 8 heads to keep the page responsive,
+  with a note when that happens.
+
+### Added — Sentence input mode
+
+- A fourth input mode turns typed text into a `[1, S]` tensor of token ids
+  against a fixed 64-word vocabulary (whole words, not subwords: BPE would
+  obscure the lesson). The surface forms are kept so the attention maps and the
+  compute trace can label themselves with the real words. Unknown words map to
+  id 0. The input hint flags the mode when the network does not start with an
+  `Embedding`, since nothing else can read integer ids.
+
+### Added — two examples
+
+- **Transformer** — a complete encoder block: embedding, positional encoding, and
+  an attention sub-layer and a feed-forward sub-layer, each wrapped in its own
+  residual. Loads in Sentence mode with a sentence already filled in.
+- **Vision Transformer** — the same encoder block fed a `[1,3,16,16]` image
+  through `Patchify`, which is the point: the block is unchanged, only the way
+  the input becomes tokens differs.
+
+### Added — import and export
+
+- `nn.LayerNorm`, `nn.Embedding`, and `nn.MultiheadAttention` now **import**.
+- **Export** emits `nn.LayerNorm` and `nn.Embedding` as ordinary one-liners.
+  Attention, positional encoding, and patchify have no one-line `nn.` equivalent,
+  so they emit helper `nn.Module` classes in a labelled, collapsible fold above
+  the model, each with a docstring explaining why no built-in layer exists
+  (`nn.MultiheadAttention` is real, but it returns a tuple and so cannot sit
+  inside an `nn.Sequential`). The imports grow `math` and
+  `torch.nn.functional as F` only when a helper is actually emitted.
+
+### Fixed — Softmax and Linear silently mishandled 3-D tensors
+
+- **`Softmax` hardcoded `shape[0]`/`shape[1]`**, so on a rank-3 `[1,6,8]` tensor
+  it computed only 6 of the 48 elements and left the rest zero. Both `Softmax`
+  and `Linear` are now rank-generic via a new `rowsOf(shape)` helper: a row-major
+  `(B,S,D)` buffer *is* a `(B*S, D)` buffer, so one loop covers both. `Linear`
+  also preserves rank instead of flattening a 3-D input to 2-D.
+  Verified bit-for-bit identical on every rank-2 shape the examples produce.
+
+### Testing
+
+- The suite grows from 294 to 387 assertions. The attention math is covered by
+  deliberately adversarial tests: row sums across every head, exact-zero causal
+  masking, a hand-computed 2×2 example, finite-difference gradient checks with
+  and without the mask, a check that the scale is √dₕ and not √D (which only
+  differ when there is more than one head), and a head-independence test that
+  perturbs one head and requires the others back bit-identical, which is the
+  guard against per-head slicing bugs.
+
 ## [2.28.0] — 2026-07-14
 
 ### Changed — published to GitHub Pages

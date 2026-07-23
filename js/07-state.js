@@ -75,7 +75,7 @@ let imageChannel = 'rgb';
 
 // Phase 2: changelog / undo
 // Keep in sync with package.json "version" (no build step, so it can't be injected).
-const APP_VERSION = '2.28.0';
+const APP_VERSION = '2.30.0';
 const changelog = [];     // [{ts, action, label, icon, snapshot}]
 let _suppressLog = false;  // batch multi-step ops (preset/import) into one entry
 
@@ -123,9 +123,30 @@ function cloneTrace(tr) {
 // ══════════════════════════════════════════════
 //  INPUT MODES
 // ══════════════════════════════════════════════
+// A tiny fixed vocab. Subword tokenization is a different lesson, and BPE would
+// obscure this one, so words map whole. Index 0 is the unknown-word slot.
+const TOKEN_VOCAB = ['<unk>',
+  'the','a','an','cat','dog','mat','sat','on','in','at','and','is','was','it',
+  'he','she','they','we','you','i','runs','ran','jumps','ate','saw','likes',
+  'big','small','red','blue','fast','slow','old','new','house','tree','car',
+  'book','food','water','sun','moon','day','night','man','woman','child','bird',
+  'fish','ball','park','school','went','came','said','has','have','not','very',
+  'with','from','to','of'];
+
+let _tokenLabels = [];   // surface strings for the current input, for axis labels
+
+function tokenizeSentence(text) {
+  const words = String(text||'').trim().split(/\s+/).filter(Boolean);
+  const ids = words.map(w => {
+    const i = TOKEN_VOCAB.indexOf(w.toLowerCase());
+    return i < 0 ? 0 : i;
+  });
+  return {ids, labels: words};
+}
+
 function setInputMode(mode) {
   inputMode = mode;
-  ['random','image','manual'].forEach(m => {
+  ['random','image','manual','tokens'].forEach(m => {
     document.getElementById(`input-${m}-ui`).style.display = m===mode?'':'none';
     document.getElementById(`imt-${m}`).classList.toggle('active', m===mode);
   });
@@ -137,9 +158,40 @@ function setInputMode(mode) {
 function expectedInputRank() {
   if (!network.length) return null;
   const t = network[0].type;
-  if (['Conv2d','MaxPool2d','AvgPool2d','BatchNorm2d','InstanceNorm2d'].includes(t)) return 4;
-  if (['Linear','BatchNorm1d'].includes(t)) return 2;
+  if (['Conv2d','MaxPool2d','AvgPool2d','BatchNorm2d','InstanceNorm2d','Patchify'].includes(t)) return 4;
+  if (['Linear','BatchNorm1d','Embedding'].includes(t)) return 2;
   return null; // Flatten / activations / loss accept either
+}
+
+// Would an image flow all the way through the current network, and what would it
+// have to be re-dimensioned to? Returns the [1,C,H,W] it would feed, a clone of
+// the network with the first Conv's in_channels and the first Linear's
+// in_features refitted to that image, and whether the chain resolves.
+// updateInputHints reports the answer; fitPresetToImage commits the clone. They
+// share this so the panel can never promise a fit that then fails to run.
+function imageProbe() {
+  const C = imageChannel==='rgb' ? 3 : 1;
+  const [H,W] = imageData ? patchCrop(imageData.H, imageData.W, network) : [32,32];
+  const inShape = [1,C,H,W];
+  const clone = network.map(l => ({type:l.type, params:{...l.params}}));
+  let s=[...inShape], convFixed=false, linFixed=false;
+  for (const l of clone) {
+    if (l.type==='Conv2d') {
+      // A conv that kept its channel count has to keep it under a new one too,
+      // or the residual it sits inside stops lining up — that's the ResNet
+      // block, whose shortcut adds the block input straight back on.
+      if (+l.params.in_channels === +l.params.out_channels) {
+        l.params.in_channels = l.params.out_channels = s[1];
+      } else if (!convFixed) { l.params.in_channels=C; }
+      convFixed=true;
+    }
+    else if (l.type==='Linear' && !linFixed)  { l.params.in_features=s[s.length-1]; linFixed=true; }
+    s = predictShape(l.type, l.params, s);
+    if (!s) break;
+  }
+  const chk = chainShape(clone, inShape);
+  return {inShape, clone, ok: chk.failIdx<0, error: chk.error,
+          failType: chk.failIdx>=0 ? network[chk.failIdx].type : null};
 }
 
 // Explain the active input mode and flag whether it fits the loaded example.
@@ -149,13 +201,16 @@ function updateInputHints() {
   const rank = expectedInputRank();
   const firstType = network.length ? network[0].type : null;
   const imgBtn = document.getElementById('imt-image');
-  // Image only ever produces a 4-D [1,C,H,W] tensor — mark it when the net wants 2-D.
-  const imgFits = rank !== 2;
+  // Ask the real shape chain whether an image fits, rather than guessing from
+  // the first layer's rank — that way the reason we give names the layer that
+  // actually rejects it.
+  const probe = network.length ? imageProbe() : null;
+  const imgFits = !probe || probe.ok;
   if (imgBtn) {
     imgBtn.classList.toggle('incompat', !imgFits);
     imgBtn.title = imgFits
       ? 'Feed a real picture as a [1,C,H,W] tensor. Fits this network.'
-      : `Feed a real picture as [1,C,H,W]. This network starts with ${firstType} (needs a 2-D [B,features] input), so an image won't fit until you put a Conv/Flatten in front.`;
+      : `Feed a real picture as [1,C,H,W]. This network won't take one: ${probe.error}.`;
   }
   let cls = '', msg = '';
   if (inputMode === 'random') {
@@ -164,14 +219,28 @@ function updateInputHints() {
   } else if (inputMode === 'image') {
     if (imgFits) {
       cls = 'ok';
-      msg = `<b>Image</b> → a real <b>[1,C,H,W]</b> tensor (resized ≤32²). ${firstType ? `Fits this ${firstType}-first network.` : 'Fits any conv-style example.'} The conv examples (CNN / Deep CNN / ResNet) are built for this.`;
+      const shp = probe ? `<b>[${probe.inShape.join(', ')}]</b>` : 'a real <b>[1,C,H,W]</b> tensor';
+      // Say so when Patchify forced a crop, so the shape on screen isn't a mystery.
+      const cropped = imageData && probe &&
+        (probe.inShape[2] !== imageData.H || probe.inShape[3] !== imageData.W)
+        ? ` Trimmed from ${imageData.W}×${imageData.H} so it divides evenly into patches.` : '';
+      msg = `<b>Image</b> → ${shp} (resized ≤32²).${cropped} ${firstType ? `Fits this ${firstType}-first network.` : 'Fits any conv-style example.'} The <b>CNN</b>, <b>ResNet</b>, <b>GAN discriminator</b> and <b>Vision Transformer</b> examples all take a picture.`;
     } else {
       cls = 'warn';
-      msg = `⚠ <b>Image</b> makes a 4-D <b>[1,C,H,W]</b> tensor, but this network starts with <b>${firstType}</b> (needs 2-D <b>[B,features]</b>). It won't run as-is, so load a CNN-style example, or add a Conv/Flatten first. Use <b>Random</b>/<b>Shape</b> for the Linear/MLP/GAN examples.`;
+      msg = `⚠ <b>Image</b> makes a 4-D <b>[1,C,H,W]</b> tensor, and this network can't take one: <b>${probe.error}</b>. Load a picture-shaped example (CNN / ResNet / GAN discriminator / Vision Transformer), or put a Conv or Flatten in front. Use <b>Random</b>/<b>Shape</b> for the Linear/MLP examples.`;
     }
+  } else if (inputMode === 'tokens') {
+    const fits = firstType === 'Embedding';
+    cls = fits ? 'ok' : 'warn';
+    msg = fits
+      ? `<b>Sentence</b> → your words become a <b>[1, S]</b> tensor of token ids, then the Embedding turns each id into a vector. The attention maps get labelled with these words.`
+      : `⚠ <b>Sentence</b> makes a <b>[1, S]</b> tensor of integer token ids, which only an <b>Embedding</b> can read. This network starts with <b>${firstType||'nothing'}</b>. Load the Transformer example, or put an Embedding first.`;
   } else { // manual / Shape
     cls = '';
-    const want = rank === 4 ? '[N,C,H,W]' : rank === 2 ? '[B,features]' : 'whatever the first layer expects';
+    const want = firstType === 'Embedding' ? '[B,S] integer token ids'
+               : rank === 4 ? '[N,C,H,W]'
+               : rank === 2 ? '[B,features]'
+               : 'whatever the first layer expects';
     msg = `<b>Shape</b> → you set the dims & fill by hand. ${firstType ? `This network's first layer (<b>${firstType}</b>) expects <b>${want}</b>.` : 'Build a network, then match its first layer.'}`;
   }
   hint.className = 'input-hint' + (cls ? ' ' + cls : '');
@@ -231,19 +300,25 @@ function setChannel(ch) {
 }
 function updateImgBadge() {
   if (!imageData) return;
-  const {W,H} = imageData;
+  const [H,W] = patchCrop(imageData.H, imageData.W, network);
   const C = imageChannel==='rgb'?3:1;
-  document.getElementById('imgShapeBadge').textContent = `tensor: [1, ${C}, ${H}, ${W}]`;
+  const crop = (H!==imageData.H || W!==imageData.W) ? ` (cropped from ${imageData.W}×${imageData.H})` : '';
+  document.getElementById('imgShapeBadge').textContent = `tensor: [1, ${C}, ${H}, ${W}]${crop}`;
 }
 
 function getImageTensor() {
-  const {rgba,W,H} = imageData;
+  const {rgba} = imageData;
   const ch = imageChannel;
+  // The tensor may be a top-left crop of the stored image (Patchify needs the
+  // side lengths to divide by patch_size), so the row stride into rgba stays the
+  // full width while the output uses the cropped one.
+  const [H,W] = patchCrop(imageData.H, imageData.W, network);
+  const stride = imageData.W;
   if (ch==='rgb') {
     // [1,3,H,W]
     const out=new Float32Array(3*H*W);
     for (let h=0;h<H;h++) for (let w=0;w<W;w++) {
-      const p4=(h*W+w)*4;
+      const p4=(h*stride+w)*4;
       out[0*H*W+h*W+w]=rgba[p4+0]/255;
       out[1*H*W+h*W+w]=rgba[p4+1]/255;
       out[2*H*W+h*W+w]=rgba[p4+2]/255;
@@ -253,7 +328,7 @@ function getImageTensor() {
     const cIdx = {gray:-1,r:0,g:1,b:2}[ch];
     const out=new Float32Array(H*W);
     for (let h=0;h<H;h++) for (let w=0;w<W;w++) {
-      const p4=(h*W+w)*4;
+      const p4=(h*stride+w)*4;
       if (cIdx===-1) out[h*W+w]=(rgba[p4]+rgba[p4+1]+rgba[p4+2])/(3*255);
       else out[h*W+w]=rgba[p4+cIdx]/255;
     }
@@ -263,9 +338,18 @@ function getImageTensor() {
 
 function buildInputTensor() {
   if (_batchOverride) return _batchOverride;
+  // Only Sentence mode has word labels. Clear them for every other mode, or a
+  // ViT's image patches would inherit the words from the last sentence run.
+  if (inputMode!=='tokens') _tokenLabels = [];
   if (inputMode==='image') {
     if (!imageData) { setStatus('upload an image first', true); return null; }
     return getImageTensor();
+  }
+  if (inputMode==='tokens') {
+    const {ids, labels} = tokenizeSentence(document.getElementById('tokenText').value);
+    if (!ids.length) { setStatus('type a sentence first', true); return null; }
+    _tokenLabels = labels;
+    return { data:Float32Array.from(ids), shape:[1, ids.length] };
   }
   if (inputMode==='manual') {
     const shapeStr = document.getElementById('manualShape').value;

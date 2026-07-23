@@ -7,6 +7,22 @@ let _mvExample=0;  // which batch example (output row) Linear traces — set by 
 let _mvChan=0;     // which channel the Compute heatmap paints / traces, for 4-D (Conv/Pool) tensors
 let _chmZoom=true; // whether hovering a heatmap pops the magnifier loupe (vs. just highlight + values)
 let _chmInChanPainted=-1; // channel currently painted on the source plane, so the stepper only repaints on a channel change
+let _mvStage=0;    // which of the 8 attention stages the trace is showing
+let _mvHead=0;     // which attention head
+
+const ATTN_STAGES = [
+  {key:'q',    label:'Q = x·Wq'},
+  {key:'k',    label:'K = x·Wk'},
+  {key:'v',    label:'V = x·Wv'},
+  {key:'score',label:'S = Q·Kᵀ'},
+  {key:'scale',label:'S / √dₕ'},
+  {key:'soft', label:'softmax(S)'},
+  {key:'av',   label:'A·V'},
+  {key:'out',  label:'concat heads · Wo'},
+];
+
+function mvSetStage(i){ _mvStage=Math.max(0,Math.min(ATTN_STAGES.length-1,i)); renderInspector(); }
+function mvSetHead(h){ _mvHead=Math.max(0,h); renderInspector(); }
 
 function mvNum(v){
   if(v==null) return '·';
@@ -43,8 +59,110 @@ function mvReduceBase(extra){
   return Object.assign({kind:'reduce', dir:'fwd', op:'sum', aRole:'data'}, extra);
 }
 
+// The 8-stage walkthrough of attention. Stages 1-7 work inside one head on
+// dh-sized vectors; stage 8 is the only one that sees all heads at once, which
+// is where the concatenation becomes visible.
+function mvAttnStage(t, layer){
+  const p=layer.params, w=layer.weights;
+  const D=parseInt(p.embed_dim), H=parseInt(p.num_heads), dh=D/H;
+  const S=t.inShape[1], MAX=16;
+  const i=Math.max(0, Math.min(_mvLine, S-1));          // the query token
+  const h=Math.max(0, Math.min(_mvHead, H-1));
+  const st=ATTN_STAGES[Math.max(0,Math.min(_mvStage,7))].key;
+  const lbl=(n)=> (_tokenLabels && _tokenLabels[n]) ? `"${_tokenLabels[n]}"` : `token ${n}`;
+  const stageNav={stages:ATTN_STAGES, stage:_mvStage, head:h, headMax:H-1, dh:dh};
+
+  // Stages 1-3: a projection is a dot product of the token row with a weight row.
+  if(st==='q'||st==='k'||st==='v'){
+    const M = st==='q'?w.Wq : st==='k'?w.Wk : w.Wv;
+    const cached = st==='q'?w._q : st==='k'?w._k : w._v;
+    const j=h*dh;                                        // first output dim of this head
+    const n=Math.min(D, MAX), terms=[];
+    for(let c=0;c<n;c++) terms.push({x:t.xIn[i*D+c], w:M[j*D+c], p:t.xIn[i*D+c]*M[j*D+c]});
+    let rest=null;
+    if(D>MAX){ let s=0; for(let c=MAX;c<D;c++) s+=t.xIn[i*D+c]*M[j*D+c]; rest={count:D-MAX, sum:s}; }
+    const U=st.toUpperCase();
+    return mvReduceBase({canBwd:false, attn:stageNav, terms, rest, hasBias:false, bias:0,
+      out:cached[i*D+j], total:D, line:i, lineMax:S-1, lineLabel:'token',
+      cols:{k:'c', a:'x[c]', b:`W${st}[${j},c]`, p:'x·W', acc:'Σ so far'},
+      sources:[
+        {sym:'<span class="sym-x">x</span>', name:`${lbl(i)}'s vector`, from:'previous layer', role:'data', vals:terms.map(tm=>tm.x)},
+        {sym:`<span class="sym-w">W${st}[${j}]</span>`, name:`${U} weights`, from:`row ${j} (head ${h}, dim 0)`, role:'weight', vals:terms.map(tm=>tm.w)},
+      ],
+      accSym:`<span class="sym-y">${U}[${i},${j}]</span>`, traceLbl:`<span class="sym-y">${U}[${i}]</span>`,
+      cap:`${U} is just a Linear projection of the input. This traces dim 0 of head ${h}'s ${U} vector for ${lbl(i)}. Q asks "what am I looking for", K advertises "what do I offer", V carries "what I pass on if chosen". Same input, three different learned views of it.`});
+  }
+
+  // Stage 4: the raw score between the query token and one key token.
+  if(st==='score'){
+    const j=Math.max(0, Math.min(_mvExample, S-1));      // the key token
+    const terms=[];
+    for(let d=0;d<dh;d++) terms.push({x:w._q[i*D+h*dh+d], w:w._k[j*D+h*dh+d], p:w._q[i*D+h*dh+d]*w._k[j*D+h*dh+d]});
+    let raw=0; for(const tm of terms) raw+=tm.p;
+    return mvReduceBase({canBwd:false, attn:stageNav, terms, rest:null, hasBias:false, bias:0,
+      out:raw, total:dh, line:i, lineMax:S-1, lineLabel:'token',
+      cols:{k:'d', a:`Q[${i},d]`, b:`K[${j},d]`, p:'Q·K', acc:'Σ so far'},
+      sources:[
+        {sym:`<span class="sym-x">Q[${i}]</span>`, name:`${lbl(i)}'s query`, from:'stage 1', role:'data', vals:terms.map(tm=>tm.x)},
+        {sym:`<span class="sym-w">K[${j}]</span>`, name:`${lbl(j)}'s key`, from:'stage 2', role:'weight', vals:terms.map(tm=>tm.w)},
+      ],
+      accSym:`<span class="sym-y">S[${i},${j}]</span>`, traceLbl:`<span class="sym-y">S[${i},${j}]</span>`,
+      cap:`The score is a plain dot product: how well does ${lbl(i)}'s query match ${lbl(j)}'s key? High means "pay attention to this one". Only ${dh} terms, because head ${h} works in its own ${dh}-dimensional slice.`});
+  }
+
+  // Stage 5: the scale. One number, but the reason for it is the lesson.
+  if(st==='scale'){
+    const j=Math.max(0, Math.min(_mvExample, S-1));
+    let raw=0; for(let d=0;d<dh;d++) raw+=w._q[i*D+h*dh+d]*w._k[j*D+h*dh+d];
+    return {kind:'scalar', dir:'fwd', attn:stageNav, line:i, lineMax:S-1, lineLabel:'token',
+      rows:[{label:`raw score S[${i},${j}]`, val:raw},
+            {label:`÷ √dₕ = √${dh}`, val:Math.sqrt(dh)},
+            {label:'scaled score', val:raw/Math.sqrt(dh)}],
+      cap:`Dot products grow with dimension: ${dh} random terms give a score of size about √${dh}. Feed that straight to softmax and it saturates, the gradient goes flat, and nothing learns. Dividing by √${dh} holds the variance near 1. Note it is √dₕ (the PER-HEAD width), not √${D}.`};
+  }
+
+  // Stage 6: softmax across the whole row. This IS the attention row.
+  if(st==='soft'){
+    const ao=(h*S+i)*S, row=[];
+    for(let j=0;j<S;j++) row.push({j, label:lbl(j), weight:w._attn[ao+j]});
+    let sum=0; for(const r of row) sum+=r.weight;
+    return {kind:'attnrow', dir:'fwd', attn:stageNav, row, sum, line:i, lineMax:S-1, lineLabel:'token',
+      cap:`Softmax turns the ${S} scaled scores into weights that sum to exactly ${sum.toFixed(4)}. This row IS what ${lbl(i)} attends to. Because it is a normalized distribution, attending more to one token necessarily means attending less to another.`};
+  }
+
+  // Stage 7: blend the value vectors by those weights.
+  if(st==='av'){
+    const d=0, ao=(h*S+i)*S, terms=[];
+    for(let j=0;j<Math.min(S,MAX);j++)
+      terms.push({x:w._attn[ao+j], w:w._v[j*D+h*dh+d], p:w._attn[ao+j]*w._v[j*D+h*dh+d]});
+    return mvReduceBase({canBwd:false, attn:stageNav, terms, rest:null, hasBias:false, bias:0,
+      out:w._ctx[i*D+h*dh+d], total:S, line:i, lineMax:S-1, lineLabel:'token',
+      cols:{k:'j', a:`A[${i},j]`, b:`V[j,0]`, p:'A·V', acc:'Σ so far'},
+      sources:[
+        {sym:`<span class="sym-x">A[${i}]</span>`, name:'attention weights', from:'stage 6', role:'data', vals:terms.map(tm=>tm.x)},
+        {sym:'<span class="sym-w">V</span>', name:'value vectors', from:'stage 3', role:'weight', vals:terms.map(tm=>tm.w)},
+      ],
+      accSym:`<span class="sym-y">ctx[${i},0]</span>`, traceLbl:`<span class="sym-y">ctx[${i}]</span>`,
+      cap:`The output for ${lbl(i)} is a weighted average of every token's value vector, weighted by the attention row. Tokens with weight near 0 contribute nothing. This is the step where information actually moves between tokens.`});
+  }
+
+  // Stage 8: heads rejoin, then one more projection.
+  const n=Math.min(D, MAX), terms=[];
+  for(let c=0;c<n;c++) terms.push({x:w._ctx[i*D+c], w:w.Wo[c], p:w._ctx[i*D+c]*w.Wo[c]});
+  return mvReduceBase({canBwd:false, attn:stageNav, terms, rest:null, hasBias:false, bias:0,
+    out:t.xOut[i*D], total:D, line:i, lineMax:S-1, lineLabel:'token',
+    cols:{k:'c', a:'ctx[c]', b:'Wo[0,c]', p:'ctx·Wo', acc:'Σ so far'},
+    sources:[
+      {sym:'<span class="sym-x">ctx</span>', name:`all ${H} heads, concatenated`, from:'stage 7', role:'data', vals:terms.map(tm=>tm.x)},
+      {sym:'<span class="sym-w">Wo[0]</span>', name:'output projection', from:'row 0 of Wo', role:'weight', vals:terms.map(tm=>tm.w)},
+    ],
+    accSym:`<span class="sym-y">y[${i},0]</span>`, traceLbl:`<span class="sym-y">y[${i}]</span>`,
+    cap:`Every head produced its own ${dh}-dim answer for ${lbl(i)}. They sit side by side in one ${D}-dim vector, and Wo mixes them. Until this point the ${H} heads never saw each other.`});
+}
+
 function mathVizDataFwd(t, layer){
   const type=layer.type, MAX=16, canBwd=mvCanBwd(t, layer);
+  if(type==='ScaledDotProductAttention' && layer.weights._attn) return mvAttnStage(t, layer);
   if(type==='Linear' && layer.weights.W){
     const inF=parseInt(layer.params.in_features), outF=parseInt(layer.params.out_features);
     const B=t.inShape[0]||1, ex=Math.max(0, Math.min(_mvExample, B-1));   // which batch example
@@ -304,13 +422,38 @@ function mvRow(sym, name, cls, cellsHtml){
 // Wrap the grid + controls + readout in a card. The header names exactly what
 // the player is tracing right now (one neuron, one output pixel, …) — the
 // general formula lives once in the equation hero above, so nothing repeats.
+// The attention stage/head picker. Stages are the 8 named steps of the layer;
+// the head selector only appears when there is more than one head to compare.
+function mvAttnNav(d){
+  if(!d || !d.attn) return '';
+  const a=d.attn;
+  const stages=a.stages.map((s,i)=>
+    `<button class="mvst-btn${i===a.stage?' on':''}" onclick="mvSetStage(${i})" title="stage ${i+1} of ${a.stages.length}">${s.label}</button>`).join('');
+  let heads='';
+  if(a.headMax>0){
+    const btns=[];
+    for(let h=0;h<=a.headMax;h++)
+      btns.push(`<button class="mvst-btn${h===a.head?' on':''}" onclick="mvSetHead(${h})" title="head ${h} works in its own ${a.dh}-dim slice">${h}</button>`);
+    heads=`<div class="mv-attnrow"><span class="mvst-tag">head</span>${btns.join('')}
+      <span class="mvst-note">${a.headMax+1} heads of ${a.dh} dims each</span></div>`;
+  }
+  return `<div class="mv-attnnav"><div class="mv-attnrow"><span class="mvst-tag">stage</span>${stages}</div>${heads}</div>`;
+}
+
 function mvCard(d, gridRows){
   const bwd=d.dir==='bwd';
   const lbl=d.traceLbl || d.accSym || '';
   // Plain-language preview of what the table below actually IS, shown before the
   // reader hits the (otherwise unlabeled) rows — so "what is this thing" is
   // answered up front instead of inferred from a caption underneath it.
-  const intro = d.kind==='reduce'
+  // Static cards (a single scalar, or a whole attention row) have nothing to
+  // fold in one term at a time, so they skip the player and its running total.
+  const isStatic = d.kind==='scalar' || d.kind==='attnrow';
+  const intro = isStatic
+    ? (d.kind==='scalar'
+        ? `No sum to walk through here: this stage is one number, and what it is <em>for</em>.`
+        : `The whole row at once, because softmax is a single operation over all the scores together.`)
+    : d.kind==='reduce'
     ? `One row per term: press <b>▶ Play</b> or <b>Step</b> to fold each one into the running sum <b>Σ</b> on the right, until it lands on the final value below.`
     : `One row per element, and this layer applies the same rule to each value independently (no running sum here).`;
   return `<div class="compute${bwd?' compute-bwd':''}">
@@ -320,10 +463,11 @@ function mvCard(d, gridRows){
       ${mvLineSelector(d)}
     </div>
     <div class="compute-body">
+      ${mvAttnNav(d)}
       <div class="mviz-intro">${intro}</div>
-      ${_mvControls}
+      ${isStatic?'':_mvControls}
       <div class="mviz-grid">${gridRows}</div>
-      <div class="mviz-sum" id="mv-sum"></div>
+      ${isStatic?'':'<div class="mviz-sum" id="mv-sum"></div>'}
       <div class="mviz-cap">${d.cap||''}</div>
     </div>
   </div>`;

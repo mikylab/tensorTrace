@@ -525,6 +525,29 @@ body.col-resizing iframe, body.col-resizing canvas { pointer-events:none; }
 .ldg-row.ldg-out.active { background:rgba(34,211,160,.14); box-shadow:inset 3px 0 0 var(--c-data); }
 .ldg-row.ldg-out .lc-k { color:var(--c-weight); font-weight:700; }
 .ldg-more { padding:6px 10px; border-top:1px solid var(--border); font-size:9.5px; color:var(--muted); font-style:italic; }
+.ldg-scalar { grid-template-columns:1fr auto; }
+.ldg-scalar .lc-k { text-align:left; }
+
+/* ── Attention: stage / head picker, and the softmax row as labelled bars ── */
+.mv-attnnav { display:flex; flex-direction:column; gap:6px; margin-bottom:12px; }
+.mv-attnrow { display:flex; align-items:center; gap:5px; flex-wrap:wrap; }
+.mvst-tag { font-family:var(--mono); font-size:8.5px; font-weight:700; letter-spacing:.5px;
+  text-transform:uppercase; color:var(--muted); margin-right:2px; }
+.mvst-btn { font-family:var(--mono); font-size:9.5px; line-height:1; padding:4px 8px; border-radius:4px;
+  border:1px solid var(--border2); background:var(--panel2); color:var(--muted); cursor:pointer; transition:all .12s; }
+.mvst-btn:hover { border-color:var(--accent); color:var(--accent2); }
+.mvst-btn.on { border-color:var(--accent); background:var(--accent-tint2); color:var(--accent2); font-weight:700; }
+.mvst-note { font-size:9px; color:var(--muted); font-style:italic; margin-left:4px; }
+
+.attnbars { border:1px solid var(--border); border-radius:6px; padding:8px 10px; font-family:var(--mono); }
+.attnbar-row { display:grid; grid-template-columns:minmax(60px,1.2fr) 3fr auto; align-items:center;
+  gap:9px; padding:3px 0; font-size:11px; }
+.attnbar-lbl { color:var(--text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.attnbar-track { height:9px; background:var(--panel2); border-radius:3px; overflow:hidden; }
+.attnbar-fill { display:block; height:100%; background:var(--c-data); border-radius:3px; transition:width .18s; }
+.attnbar-val { text-align:right; }
+.attnbar-sum { margin-top:7px; padding-top:7px; border-top:1px solid var(--border);
+  font-size:10.5px; color:var(--muted); text-align:right; }
 
 /* Backward equation block + shape-flow chip row */
 .eq-grad { border-color:rgba(245,158,11,.3); }
@@ -1068,3 +1091,19 @@ i.dh-out, .dh-col .dh-out { background:var(--c-data); }
 .of-row { margin-top: -4px; }
 .of-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text); cursor: pointer; }
 .of-toggle input { accent-color: var(--accent); cursor: pointer; }
+
+/* ── Attention maps: one S×S matrix per head, shared 0..1 color scale ── */
+.am-wrap { display:grid; gap:14px; margin-top:10px; }
+.am-cell-wrap { border:1px solid var(--border); border-radius:6px; padding:9px 10px; background:var(--panel2); min-width:0; }
+.am-head { font-family:var(--mono); font-size:9px; font-weight:700; letter-spacing:.5px;
+  text-transform:uppercase; color:var(--muted); margin-bottom:7px; }
+.am-grid { display:flex; flex-direction:column; gap:2px; font-family:var(--mono); }
+.am-row { display:grid; grid-template-columns:minmax(34px,52px) 1fr; align-items:center; gap:6px; }
+.am-rlbl { font-size:9px; color:var(--muted); text-align:right; overflow:hidden;
+  text-overflow:ellipsis; white-space:nowrap; }
+.am-cells { display:grid; gap:2px; }
+.am-cell { display:block; aspect-ratio:1; border-radius:2px; cursor:help; }
+.am-clbl { font-size:8px; color:var(--muted); text-align:center; overflow:hidden;
+  text-overflow:ellipsis; white-space:nowrap; }
+.am-note { font-size:9.5px; color:var(--muted); font-style:italic; margin-bottom:6px; }
+.am-caption { margin-top:10px; font-size:10.5px; color:var(--muted); line-height:1.5; }
